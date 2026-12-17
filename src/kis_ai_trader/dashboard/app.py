@@ -41,6 +41,11 @@ class KillSwitchRequest(BaseModel):
     reason: str = ""
 
 
+class PositionTargetUpdateRequest(BaseModel):
+    take_profit_price: float | None = Field(default=None, gt=0)
+    stop_loss_price: float | None = Field(default=None, gt=0)
+
+
 class CashFlowCreateRequest(BaseModel):
     flow_date: str = Field(default="")
     flow_type: CashFlowType
@@ -313,6 +318,31 @@ def create_app(
     @app.get("/api/runs", tags=["Dashboard"])
     def get_runs(limit: int = 15) -> dict[str, Any]:
         return {"items": tool_service.db.get_recent_runs(limit=min(max(limit, 1), 100))}
+
+    @app.get("/api/position-targets", tags=["Dashboard"])
+    def get_position_targets() -> dict[str, Any]:
+        return {"items": tool_service.get_position_targets()}
+
+    @app.put("/api/position-targets/{market}/{symbol}", tags=["Dashboard"])
+    def update_position_target(
+        market: Market,
+        symbol: str,
+        payload: PositionTargetUpdateRequest,
+    ) -> dict[str, Any]:
+        try:
+            return tool_service.set_position_target(
+                market.value,
+                symbol,
+                take_profit_price=payload.take_profit_price,
+                stop_loss_price=payload.stop_loss_price,
+                source="manual",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/position-targets/{market}/{symbol}", tags=["Dashboard"])
+    def reset_position_target(market: Market, symbol: str) -> dict[str, Any]:
+        return tool_service.reset_position_target(market.value, symbol)
 
     @app.get("/api/orders", tags=["Dashboard"])
     def get_orders(limit: int = 50) -> dict[str, Any]:

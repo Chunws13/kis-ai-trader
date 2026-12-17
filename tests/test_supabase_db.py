@@ -109,10 +109,13 @@ def test_supabase_database_crud_and_headers() -> None:
                 ]
                 return httpx.Response(200, json=out)
 
-        if table == "ai_decisions" and request.method == "POST":
-            d = {"id": len(decisions) + 1, **body}
-            decisions.append(d)
-            return httpx.Response(201, json=[d])
+        if table == "ai_decisions":
+            if request.method == "POST":
+                d = {"id": len(decisions) + 1, **body}
+                decisions.append(d)
+                return httpx.Response(201, json=[d])
+            if request.method == "GET":
+                return httpx.Response(200, json=list(reversed(decisions)))
 
         if table == "orders":
             if request.method == "POST":
@@ -165,6 +168,8 @@ def test_supabase_database_crud_and_headers() -> None:
         order_type=OrderType.LIMIT,
         limit_price=72000,
         confidence=0.82,
+        stop_loss_price=68000,
+        take_profit_price=82000,
         reasoning="분할 매수",
         key_factors=["정배열"],
     )
@@ -207,6 +212,16 @@ def test_supabase_database_crud_and_headers() -> None:
     assert db.has_recent_order_for_symbol(Market.KR, "005930", within_minutes=30) is True
     assert db.get_latest_snapshot()["total_equity_krw"] == 1_000_000
     assert len(db.get_equity_history()) == 1
+
+    ai_targets = db.get_latest_decision_targets()
+    assert ai_targets["KR:005930"].take_profit_price == 82000.0
+    assert ai_targets["KR:005930"].stop_loss_price == 68000.0
+
+    saved_t = db.upsert_position_target(Market.KR, "005930", take_profit_price=85000.0, stop_loss_price=67000.0)
+    assert saved_t.source == "manual"
+    assert db.list_position_targets()["KR:005930"].take_profit_price == 85000.0
+    assert db.delete_position_target(Market.KR, "005930") is True
+    assert "KR:005930" not in db.list_position_targets()
 
     # Legacy JWT key -> apikey + Authorization Bearer
     legacy_headers: list[dict[str, str]] = []

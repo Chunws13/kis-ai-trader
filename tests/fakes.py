@@ -3,10 +3,17 @@ from __future__ import annotations
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 from kis_ai_trader.config import DEFAULT_USD_KRW_RATE, Settings
-from kis_ai_trader.db import aggregate_daily_equity
+from kis_ai_trader.db import (
+    POSITION_TARGETS_STATE_KEY,
+    aggregate_daily_equity,
+    extract_latest_decision_targets,
+    parse_position_targets_state,
+    position_target_key,
+    serialize_position_targets_state,
+)
 from kis_ai_trader.kis.utils import normalize_exchange_for_order, round_price_to_tick
 from kis_ai_trader.market.news import NewsFetcher
 from kis_ai_trader.models import (
@@ -21,6 +28,7 @@ from kis_ai_trader.models import (
     OrderType,
     PortfolioSummary,
     Position,
+    PositionTarget,
     Quote,
     RiskCheckResult,
     RiskConfig,
@@ -83,6 +91,53 @@ class FakeDatabase:
         with self._lock:
             self._risk_config = cfg.model_copy(update={"updated_at": utc_now_iso()})
             return self._risk_config.model_copy()
+
+    def list_position_targets(self) -> dict[str, PositionTarget]:
+        return parse_position_targets_state(self.get_state(POSITION_TARGETS_STATE_KEY))
+
+    def upsert_position_target(
+        self,
+        market: Market,
+        symbol: str,
+        *,
+        take_profit_price: float | None = None,
+        stop_loss_price: float | None = None,
+        source: Literal["manual", "ai"] = "manual",
+        preserve_unset: bool = False,
+    ) -> PositionTarget:
+        sym = symbol.strip().upper()
+        key = position_target_key(market, sym)
+        with self._lock:
+            targets = self.list_position_targets()
+            existing = targets.get(key)
+            tp = take_profit_price if (take_profit_price is not None or not preserve_unset) else (existing.take_profit_price if existing else None)
+            sl = stop_loss_price if (stop_loss_price is not None or not preserve_unset) else (existing.stop_loss_price if existing else None)
+            item = PositionTarget(
+                market=market,
+                symbol=sym,
+                take_profit_price=tp,
+                stop_loss_price=sl,
+                source=source,
+                updated_at=utc_now_iso(),
+            )
+            targets[key] = item
+            self.set_state(POSITION_TARGETS_STATE_KEY, serialize_position_targets_state(targets))
+            return item
+
+    def delete_position_target(self, market: Market, symbol: str) -> bool:
+        key = position_target_key(market, symbol)
+        with self._lock:
+            targets = self.list_position_targets()
+            if key not in targets:
+                return False
+            targets.pop(key, None)
+            self.set_state(POSITION_TARGETS_STATE_KEY, serialize_position_targets_state(targets))
+            return True
+
+    def get_latest_decision_targets(self, limit: int = 200) -> dict[str, PositionTarget]:
+        with self._lock:
+            rows = list(reversed(self._decisions[-limit:]))
+        return extract_latest_decision_targets(rows)
 
     def get_or_set_daily_baseline_equity(self, date_str: str, current_equity_krw: float) -> float:
         key = f"daily_baseline_equity_krw:{date_str}"

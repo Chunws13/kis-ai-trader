@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 
@@ -15,6 +16,7 @@ from kis_ai_trader.models import (
     OrderSide,
     OrderStatus,
     PortfolioSummary,
+    PositionTarget,
     RiskCheckResult,
     RiskConfig,
     ToolCallTrace,
@@ -25,6 +27,71 @@ from kis_ai_trader.models import (
 
 logger = logging.getLogger(__name__)
 _KST = timezone(timedelta(hours=9))
+POSITION_TARGETS_STATE_KEY = "position_targets"
+
+
+def position_target_key(market: Market | str, symbol: str) -> str:
+    mkt = market.value if isinstance(market, Market) else str(market).strip().upper()
+    return f"{mkt}:{symbol.strip().upper()}"
+
+
+def parse_position_targets_state(raw: str | None) -> dict[str, PositionTarget]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    targets: dict[str, PositionTarget] = {}
+    for key, val in parsed.items():
+        if not isinstance(val, dict):
+            continue
+        try:
+            item = PositionTarget.model_validate(val)
+            targets[position_target_key(item.market, item.symbol)] = item
+        except Exception:
+            continue
+    return targets
+
+
+def serialize_position_targets_state(targets: dict[str, PositionTarget]) -> str:
+    return json.dumps({k: v.model_dump(mode="json") for k, v in sorted(targets.items())}, ensure_ascii=False)
+
+
+def extract_latest_decision_targets(rows: list[dict[str, Any]]) -> dict[str, PositionTarget]:
+    """Extract the most recent AI-provided take-profit / stop-loss per (market, symbol)."""
+    latest: dict[str, PositionTarget] = {}
+    for row in rows:
+        status = str(row.get("execution_status") or "").upper()
+        if status in {"REJECTED", "FAILED"}:
+            continue
+        raw_tp = row.get("take_profit_price")
+        raw_sl = row.get("stop_loss_price")
+        tp = float(raw_tp) if raw_tp is not None and float(raw_tp) > 0 else None
+        sl = float(raw_sl) if raw_sl is not None and float(raw_sl) > 0 else None
+        if tp is None and sl is None:
+            continue
+        try:
+            mkt = Market(str(row.get("market") or "").upper())
+        except ValueError:
+            continue
+        sym = str(row.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        key = position_target_key(mkt, sym)
+        if key in latest:
+            continue
+        latest[key] = PositionTarget(
+            market=mkt,
+            symbol=sym,
+            take_profit_price=tp,
+            stop_loss_price=sl,
+            source="ai",
+            updated_at=str(row.get("created_at") or utc_now_iso()),
+        )
+    return latest
 
 
 def _parse_iso_dt(value: Any) -> datetime | None:
@@ -107,6 +174,19 @@ class TradingRepository(Protocol):
     def get_kill_switch_status(self) -> dict[str, Any]: ...
     def get_risk_config(self) -> RiskConfig: ...
     def update_risk_config(self, cfg: RiskConfig) -> RiskConfig: ...
+    def list_position_targets(self) -> dict[str, PositionTarget]: ...
+    def upsert_position_target(
+        self,
+        market: Market,
+        symbol: str,
+        *,
+        take_profit_price: float | None = None,
+        stop_loss_price: float | None = None,
+        source: Literal["manual", "ai"] = "manual",
+        preserve_unset: bool = False,
+    ) -> PositionTarget: ...
+    def delete_position_target(self, market: Market, symbol: str) -> bool: ...
+    def get_latest_decision_targets(self, limit: int = 200) -> dict[str, PositionTarget]: ...
     def get_or_set_daily_baseline_equity(self, date_str: str, current_equity_krw: float) -> float: ...
     def adjust_daily_baseline_equity(self, date_str: str, delta_krw: float) -> float | None: ...
     def list_cash_flows(self, limit: int = 200) -> list[CashFlowItem]: ...
@@ -278,6 +358,59 @@ class SupabaseDatabase:
             row.pop("id", None)
             return RiskConfig.model_validate(row)
         return cfg.model_copy(update={"updated_at": payload["updated_at"]})
+
+    # --- Position Targets (Take-Profit / Stop-Loss) ---
+    def list_position_targets(self) -> dict[str, PositionTarget]:
+        return parse_position_targets_state(self.get_state(POSITION_TARGETS_STATE_KEY))
+
+    def upsert_position_target(
+        self,
+        market: Market,
+        symbol: str,
+        *,
+        take_profit_price: float | None = None,
+        stop_loss_price: float | None = None,
+        source: Literal["manual", "ai"] = "manual",
+        preserve_unset: bool = False,
+    ) -> PositionTarget:
+        sym = symbol.strip().upper()
+        key = position_target_key(market, sym)
+        targets = self.list_position_targets()
+        existing = targets.get(key)
+        tp = take_profit_price if (take_profit_price is not None or not preserve_unset) else (existing.take_profit_price if existing else None)
+        sl = stop_loss_price if (stop_loss_price is not None or not preserve_unset) else (existing.stop_loss_price if existing else None)
+        item = PositionTarget(
+            market=market,
+            symbol=sym,
+            take_profit_price=tp,
+            stop_loss_price=sl,
+            source=source,
+            updated_at=utc_now_iso(),
+        )
+        targets[key] = item
+        self.set_state(POSITION_TARGETS_STATE_KEY, serialize_position_targets_state(targets))
+        return item
+
+    def delete_position_target(self, market: Market, symbol: str) -> bool:
+        key = position_target_key(market, symbol)
+        targets = self.list_position_targets()
+        if key not in targets:
+            return False
+        targets.pop(key, None)
+        self.set_state(POSITION_TARGETS_STATE_KEY, serialize_position_targets_state(targets))
+        return True
+
+    def get_latest_decision_targets(self, limit: int = 200) -> dict[str, PositionTarget]:
+        rows = self._request(
+            "GET",
+            "ai_decisions",
+            params={
+                "select": "id,market,symbol,action,stop_loss_price,take_profit_price,created_at,execution_status",
+                "order": "id.desc",
+                "limit": str(limit),
+            },
+        ) or []
+        return extract_latest_decision_targets(rows)
 
     def get_or_set_daily_baseline_equity(self, date_str: str, current_equity_krw: float) -> float:
         key = f"daily_baseline_equity_krw:{date_str}"

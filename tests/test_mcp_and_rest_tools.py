@@ -330,3 +330,85 @@ def test_cash_flow_ledger_baseline_adjustment_and_hint() -> None:
         r_del = client.delete(f"/api/cash-flows/{dep_id}")
         assert r_del.status_code == 200
         assert r_del.json()["adjusted_daily_baseline"] == pytest.approx(initial_eq, abs=1.0)
+
+
+def test_position_targets_ai_sync_manual_override_and_dashboard_tab() -> None:
+    cfg = _settings(dry_run=True)
+    service = build_test_service(cfg, risk_config=RiskConfig(allow_off_hours_execution=True))
+    app = create_app(settings=cfg, service=service)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # Dashboard UI replaces AI decisions tab with TP/SL management tab
+        html = client.get("/").text
+        assert "목표가 / 손절 관리" in html
+        assert "AI 판단 근거 &amp; 도구 추적" not in html
+
+        # Initial overview creates snapshot with held KR:005930 (avg 70,000, current 72,500)
+        assert client.get("/api/overview").status_code == 200
+        res0 = client.get("/api/position-targets").json()["items"]
+        assert len(res0) == 1
+        assert res0[0]["symbol"] == "005930"
+        assert res0[0]["avg_price"] == 70_000.0
+        assert res0[0]["current_price"] == 72_500.0
+        assert res0[0]["target_status"] == "UNSET"
+        assert res0[0]["target_source"] == "none"
+
+        # AI execute_trade automatically syncs take_profit_price / stop_loss_price
+        r_exec = client.post(
+            "/api/tools/execute-trade",
+            json={
+                "market": "KR",
+                "symbol": "005930",
+                "action": "BUY",
+                "quantity": 1,
+                "confidence": 0.85,
+                "take_profit_price": 80000,
+                "stop_loss_price": 65000,
+                "reasoning": "실적 모멘텀 매수",
+            },
+        )
+        assert r_exec.status_code == 200
+
+        res1 = client.get("/api/position-targets").json()["items"]
+        assert res1[0]["take_profit_price"] == 80_000.0
+        assert res1[0]["stop_loss_price"] == 65_000.0
+        assert res1[0]["target_source"] == "ai"
+        assert res1[0]["target_status"] == "ACTIVE"
+        assert res1[0]["risk_reward_ratio"] == 2.0
+        assert res1[0]["range_progress_pct"] == 50.0
+
+        # Invalid manual target (TP <= SL) is rejected with 400
+        r_bad = client.put(
+            "/api/position-targets/KR/005930",
+            json={"take_profit_price": 65000, "stop_loss_price": 70000},
+        )
+        assert r_bad.status_code == 400
+
+        # Manual override from dashboard (TP reached because current_price=72,500 >= 72,000)
+        r_put = client.put(
+            "/api/position-targets/KR/005930",
+            json={"take_profit_price": 72000, "stop_loss_price": 66000},
+        )
+        assert r_put.status_code == 200
+        res2 = client.get("/api/position-targets").json()["items"]
+        assert res2[0]["take_profit_price"] == 72_000.0
+        assert res2[0]["stop_loss_price"] == 66_000.0
+        assert res2[0]["target_source"] == "manual"
+        assert res2[0]["has_manual_override"] is True
+        assert res2[0]["target_status"] == "TP_REACHED"
+        assert res2[0]["ai_default_take_profit"] == 80_000.0
+        assert res2[0]["ai_default_stop_loss"] == 65_000.0
+
+        # Portfolio tool exposes user-edited targets to MCP / AI agents
+        pf_tool = client.get("/api/tools/portfolio?refresh=false").json()
+        assert pf_tool["position_targets"][0]["take_profit_price"] == 72_000.0
+
+        # Resetting manual override restores AI decision defaults
+        r_del = client.delete("/api/position-targets/KR/005930")
+        assert r_del.status_code == 200
+        assert r_del.json()["deleted"] is True
+        res3 = client.get("/api/position-targets").json()["items"]
+        assert res3[0]["take_profit_price"] == 80_000.0
+        assert res3[0]["stop_loss_price"] == 65_000.0
+        assert res3[0]["target_source"] == "ai"
+        assert res3[0]["has_manual_override"] is False

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -147,6 +147,15 @@ class Position(BaseModel):
     profit_loss: float
     profit_loss_pct: float
     currency: str = "KRW"
+
+
+class PositionTarget(BaseModel):
+    market: Market
+    symbol: str
+    take_profit_price: float | None = Field(default=None, gt=0)
+    stop_loss_price: float | None = Field(default=None, gt=0)
+    source: Literal["manual", "ai"] = "manual"
+    updated_at: str = Field(default_factory=utc_now_iso)
 
 
 class MarketAccount(BaseModel):

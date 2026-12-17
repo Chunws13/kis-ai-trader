@@ -3,10 +3,10 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from kis_ai_trader.config import Settings
-from kis_ai_trader.db import TradingRepository, create_database
+from kis_ai_trader.db import TradingRepository, create_database, position_target_key
 from kis_ai_trader.kis.client import BrokerClient, KisClient
 from kis_ai_trader.kis.utils import normalize_exchange_for_order
 from kis_ai_trader.market.hours import get_all_market_statuses
@@ -95,8 +95,10 @@ class TradingToolService:
     def get_portfolio_summary(self, refresh: bool = True) -> dict[str, Any]:
         if refresh:
             summary = self.refresh_portfolio_snapshot()
+            positions = [p.model_dump() for p in [*summary.kr.positions, *summary.us.positions]]
             return {
                 "portfolio": summary.model_dump(),
+                "position_targets": self.get_position_targets(positions),
                 "market_hours": get_all_market_statuses(),
                 "risk": self.risk_manager.get_risk_snapshot(summary),
             }
@@ -104,16 +106,181 @@ class TradingToolService:
         latest = self.db.get_latest_snapshot()
         if latest is None:
             summary = self.refresh_portfolio_snapshot()
+            positions = [p.model_dump() for p in [*summary.kr.positions, *summary.us.positions]]
             return {
                 "portfolio": summary.model_dump(),
+                "position_targets": self.get_position_targets(positions),
                 "market_hours": get_all_market_statuses(),
                 "risk": self.risk_manager.get_risk_snapshot(summary),
             }
         return {
             "portfolio": latest,
+            "position_targets": self.get_position_targets(latest.get("positions") or []),
             "market_hours": get_all_market_statuses(),
             "kill_switch": self.db.get_kill_switch_status(),
         }
+
+    def _sync_ai_position_target(self, decision: TradeDecision) -> None:
+        tp = decision.take_profit_price if (decision.take_profit_price and decision.take_profit_price > 0) else None
+        sl = decision.stop_loss_price if (decision.stop_loss_price and decision.stop_loss_price > 0) else None
+        if tp is None and sl is None:
+            return
+        if tp is not None and sl is not None and tp <= sl:
+            return
+        try:
+            self.db.upsert_position_target(
+                decision.market,
+                decision.symbol,
+                take_profit_price=tp,
+                stop_loss_price=sl,
+                source="ai",
+                preserve_unset=True,
+            )
+        except Exception as exc:
+            logger.warning("Failed to sync AI position target for %s:%s: %s", decision.market.value, decision.symbol, exc)
+
+    def get_position_targets(self, positions: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        if positions is None:
+            latest = self.db.get_latest_snapshot()
+            positions = list(latest.get("positions") or []) if latest else []
+
+        saved_targets = self.db.list_position_targets()
+        ai_defaults = self.db.get_latest_decision_targets(limit=200)
+
+        recent_buys: dict[str, dict[str, Any]] = {}
+        for order in self.db.get_recent_orders(limit=100):
+            if str(order.get("side") or "").upper() != "BUY":
+                continue
+            if str(order.get("status") or "").upper() not in {"SUBMITTED", "DRY_RUN"}:
+                continue
+            okey = position_target_key(str(order.get("market") or ""), str(order.get("symbol") or ""))
+            if okey not in recent_buys:
+                recent_buys[okey] = order
+
+        items: list[dict[str, Any]] = []
+        for pos in positions:
+            raw_mkt = pos.get("market") or "KR"
+            mkt = raw_mkt.value if isinstance(raw_mkt, Market) else str(raw_mkt).strip().upper()
+            sym = str(pos.get("symbol") or "").strip().upper()
+            key = position_target_key(mkt, sym)
+
+            entry_price = float(pos.get("avg_price") or 0.0)
+            current_price = float(pos.get("current_price") or 0.0)
+            currency = str(pos.get("currency") or ("USD" if mkt == "US" else "KRW")).upper()
+
+            saved = saved_targets.get(key)
+            ai_def = ai_defaults.get(key)
+            active = saved if saved is not None else ai_def
+
+            tp = active.take_profit_price if active is not None else None
+            sl = active.stop_loss_price if active is not None else None
+
+            if active is None or (tp is None and sl is None):
+                source = "none"
+            else:
+                source = active.source
+
+            to_tp_pct = round((tp - current_price) / current_price * 100.0, 2) if (tp and current_price > 0) else None
+            to_sl_pct = round((sl - current_price) / current_price * 100.0, 2) if (sl and current_price > 0) else None
+            entry_to_tp_pct = round((tp - entry_price) / entry_price * 100.0, 2) if (tp and entry_price > 0) else None
+            entry_to_sl_pct = round((sl - entry_price) / entry_price * 100.0, 2) if (sl and entry_price > 0) else None
+
+            risk_reward_ratio: float | None = None
+            if tp and sl and entry_price > 0 and tp > entry_price > sl:
+                risk_reward_ratio = round((tp - entry_price) / (entry_price - sl), 2)
+
+            range_progress_pct: float | None = None
+            entry_progress_pct: float | None = None
+            if tp and sl and tp > sl:
+                span = tp - sl
+                if current_price > 0:
+                    range_progress_pct = round((current_price - sl) / span * 100.0, 1)
+                if entry_price > 0:
+                    entry_progress_pct = round((entry_price - sl) / span * 100.0, 1)
+
+            if tp and current_price > 0 and current_price >= tp:
+                target_status = "TP_REACHED"
+            elif sl and current_price > 0 and current_price <= sl:
+                target_status = "SL_TRIGGERED"
+            elif tp or sl:
+                target_status = "ACTIVE"
+            else:
+                target_status = "UNSET"
+
+            last_buy = recent_buys.get(key)
+            items.append(
+                {
+                    "market": mkt,
+                    "symbol": sym,
+                    "exchange": str(pos.get("exchange") or ("KRX" if mkt == "KR" else "NASD")),
+                    "name": str(pos.get("name") or sym),
+                    "currency": currency,
+                    "quantity": int(pos.get("quantity") or 0),
+                    "avg_price": entry_price,
+                    "current_price": current_price,
+                    "eval_amount": float(pos.get("eval_amount") or 0.0),
+                    "profit_loss": float(pos.get("profit_loss") or 0.0),
+                    "profit_loss_pct": float(pos.get("profit_loss_pct") or 0.0),
+                    "last_buy_price": float(last_buy["price"]) if last_buy and last_buy.get("price") else None,
+                    "last_buy_at": str(last_buy["created_at"]) if last_buy and last_buy.get("created_at") else None,
+                    "take_profit_price": tp,
+                    "stop_loss_price": sl,
+                    "target_source": source,
+                    "has_manual_override": bool(saved is not None and saved.source == "manual"),
+                    "ai_default_take_profit": ai_def.take_profit_price if ai_def else None,
+                    "ai_default_stop_loss": ai_def.stop_loss_price if ai_def else None,
+                    "to_tp_pct": to_tp_pct,
+                    "to_sl_pct": to_sl_pct,
+                    "entry_to_tp_pct": entry_to_tp_pct,
+                    "entry_to_sl_pct": entry_to_sl_pct,
+                    "risk_reward_ratio": risk_reward_ratio,
+                    "range_progress_pct": range_progress_pct,
+                    "entry_progress_pct": entry_progress_pct,
+                    "target_status": target_status,
+                    "target_updated_at": active.updated_at if active is not None else None,
+                }
+            )
+        return items
+
+    def set_position_target(
+        self,
+        market: str,
+        symbol: str,
+        *,
+        take_profit_price: float | None = None,
+        stop_loss_price: float | None = None,
+        source: Literal["manual", "ai"] = "manual",
+    ) -> dict[str, Any]:
+        mkt = Market(market.strip().upper())
+        sym = symbol.strip().upper()
+        if not sym:
+            raise ValueError("종목코드(symbol)를 입력하세요.")
+        if take_profit_price is not None and take_profit_price <= 0:
+            raise ValueError("목표 익절가는 0보다 커야 합니다.")
+        if stop_loss_price is not None and stop_loss_price <= 0:
+            raise ValueError("목표 손절가는 0보다 커야 합니다.")
+        if (
+            take_profit_price is not None
+            and stop_loss_price is not None
+            and take_profit_price <= stop_loss_price
+        ):
+            raise ValueError("목표 익절가는 목표 손절가보다 높아야 합니다.")
+
+        saved = self.db.upsert_position_target(
+            mkt,
+            sym,
+            take_profit_price=take_profit_price,
+            stop_loss_price=stop_loss_price,
+            source=source,
+            preserve_unset=False,
+        )
+        return {"ok": True, "target": saved.model_dump()}
+
+    def reset_position_target(self, market: str, symbol: str) -> dict[str, Any]:
+        mkt = Market(market.strip().upper())
+        sym = symbol.strip().upper()
+        deleted = self.db.delete_position_target(mkt, sym)
+        return {"ok": True, "deleted": deleted}
 
     def get_watchlist(self, market: str = "ALL", enabled_only: bool = True) -> dict[str, Any]:
         filt = market.strip().upper()
@@ -367,6 +534,7 @@ class TradingToolService:
         if act == TradeAction.HOLD:
             risk_res = RiskCheckResult(approved=True, reasons=["HOLD 판단 기록 (주문 없음)"])
             decision_id = self.db.record_decision(run_id, decision, risk_res, OrderStatus.SKIPPED)
+            self._sync_ai_position_target(decision)
             trace = ToolCallTrace(
                 step=1,
                 tool_name="execute_trade",
@@ -464,6 +632,8 @@ class TradingToolService:
             dry_run=self.settings.dry_run,
             result=exec_result,
         )
+        if exec_result.status in {OrderStatus.SUBMITTED, OrderStatus.DRY_RUN} and act == TradeAction.BUY:
+            self._sync_ai_position_target(decision)
         if exec_result.status == OrderStatus.SUBMITTED:
             updated_pf = self.broker.get_portfolio_summary(enabled_markets=enabled_markets)
             self.db.record_portfolio_snapshot(updated_pf)
