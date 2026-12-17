@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from kis_ai_trader.config import Settings
 from kis_ai_trader.dashboard.app import create_app
+from kis_ai_trader.db import aggregate_daily_equity
 from kis_ai_trader.mcp_server import create_mcp_server
 from kis_ai_trader.models import RiskConfig
 from tests.fakes import build_test_service
@@ -222,3 +223,46 @@ def test_dashboard_rest_tools_and_streamable_http_mcp() -> None:
         assert r_list.status_code == 200
         listed = {t["name"] for t in r_list.json()["result"]["tools"]}
         assert "execute_trade" in listed and "get_portfolio_summary" in listed
+
+
+def test_daily_equity_aggregation_and_cron_snapshot() -> None:
+    # 2026-12-16 14:50 UTC = 2026-12-16 23:50 KST
+    # 2026-12-16 15:10 UTC = 2026-12-17 00:10 KST (rolls into next KST date!)
+    # 2026-12-17 06:35 UTC = 2026-12-17 15:35 KST (latest on 2026-12-17)
+    daily = aggregate_daily_equity(
+        [
+            {"id": 1, "timestamp": "2026-12-16T01:00:00+00:00", "total_equity_krw": 1_000_000},
+            {"id": 2, "timestamp": "2026-12-16T14:50:00+00:00", "total_equity_krw": 1_020_000},
+            {"id": 3, "timestamp": "2026-12-16T15:10:00+00:00", "total_equity_krw": 1_015_000},
+            {"id": 4, "timestamp": "2026-12-17T06:35:00+00:00", "total_equity_krw": 1_050_000},
+        ]
+    )
+    assert [d["date"] for d in daily] == ["2026-12-16", "2026-12-17"]
+    assert daily[0]["total_equity_krw"] == 1_020_000
+    assert daily[1]["total_equity_krw"] == 1_050_000
+
+    cfg = _settings(dry_run=True)
+    service = build_test_service(cfg, risk_config=RiskConfig(allow_off_hours_execution=True))
+    app = create_app(settings=cfg, service=service)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # First cron call records snapshot when none exists yet
+        r1 = client.get("/api/cron/snapshot?min_interval_minutes=60")
+        assert r1.status_code == 200
+        assert r1.json()["ok"] is True
+        assert r1.json()["recorded"] is True
+
+        # Immediate second call is throttled (no duplicate KIS call)
+        r2 = client.get("/api/cron/snapshot?min_interval_minutes=60")
+        assert r2.status_code == 200
+        assert r2.json()["ok"] is True
+        assert r2.json()["recorded"] is False
+        assert r2.json()["reason"] == "throttled"
+
+        # Daily equity API returns 1 entry with KST date
+        r_daily = client.get("/api/equity?mode=daily&days=90")
+        assert r_daily.status_code == 200
+        body = r_daily.json()
+        assert body["mode"] == "daily"
+        assert len(body["items"]) == 1
+        assert len(body["items"][0]["date"]) == 10

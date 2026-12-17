@@ -22,6 +22,41 @@ from kis_ai_trader.models import (
 )
 
 logger = logging.getLogger(__name__)
+_KST = timezone(timedelta(hours=9))
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def aggregate_daily_equity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse timestamped snapshots into one latest closing point per KST date."""
+    by_date: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        dt = _parse_iso_dt(row.get("timestamp"))
+        date_key = dt.astimezone(_KST).strftime("%Y-%m-%d") if dt else str(row.get("timestamp", ""))[:10]
+        if not date_key:
+            continue
+        existing = by_date.get(date_key)
+        cur_key = (str(row.get("timestamp", "")), int(row.get("id", 0)))
+        if existing is None or cur_key >= (str(existing.get("timestamp", "")), int(existing.get("id", 0))):
+            entry = dict(row)
+            entry["date"] = date_key
+            by_date[date_key] = entry
+    return [by_date[k] for k in sorted(by_date.keys())]
 
 
 class SupabaseDatabaseError(RuntimeError):
@@ -56,6 +91,7 @@ class TradingRepository(Protocol):
     def has_recent_order_for_symbol(self, market: Market, symbol: str, within_minutes: int, statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN")) -> bool: ...
     def get_latest_snapshot(self) -> dict[str, Any] | None: ...
     def get_equity_history(self, limit: int = 120) -> list[dict[str, Any]]: ...
+    def get_daily_equity_history(self, days: int = 90) -> list[dict[str, Any]]: ...
     def get_recent_runs(self, limit: int = 20) -> list[dict[str, Any]]: ...
     def get_recent_orders(self, limit: int = 50) -> list[dict[str, Any]]: ...
 
@@ -534,6 +570,29 @@ class SupabaseDatabase:
         for item in items:
             item["dry_run"] = bool(item.get("dry_run", True))
         return items
+
+    def get_daily_equity_history(self, days: int = 90) -> list[dict[str, Any]]:
+        clamped_days = min(max(int(days), 1), 365)
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=clamped_days)).isoformat()
+        rows = self._request(
+            "GET",
+            "portfolio_snapshots",
+            params={
+                "select": (
+                    "id,timestamp,mode,dry_run,"
+                    "kr_cash,kr_stock_eval,kr_total,kr_pnl,"
+                    "us_cash,us_stock_eval,us_total,us_pnl,"
+                    "usd_krw_rate,total_equity_krw"
+                ),
+                "timestamp": f"gte.{cutoff}",
+                "order": "id.desc",
+                "limit": "2000",
+            },
+        ) or []
+        items = [dict(r) for r in reversed(rows)]
+        for item in items:
+            item["dry_run"] = bool(item.get("dry_run", True))
+        return aggregate_daily_equity(items)
 
     def get_recent_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._request(

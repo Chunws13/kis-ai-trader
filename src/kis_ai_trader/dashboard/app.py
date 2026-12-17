@@ -215,8 +215,19 @@ def create_app(
         return {"ok": True, "risk_config": saved.model_dump()}
 
     @app.get("/api/equity", tags=["Dashboard"])
-    def get_equity(limit: int = 120) -> dict[str, Any]:
-        return {"items": tool_service.db.get_equity_history(limit=min(max(limit, 1), 500))}
+    def get_equity(limit: int = 120, mode: str = "snapshot", days: int = 90) -> dict[str, Any]:
+        m = mode.strip().lower()
+        if m == "daily":
+            clamped_days = min(max(days, 1), 365)
+            return {
+                "mode": "daily",
+                "days": clamped_days,
+                "items": tool_service.db.get_daily_equity_history(days=clamped_days),
+            }
+        return {
+            "mode": "snapshot",
+            "items": tool_service.db.get_equity_history(limit=min(max(limit, 1), 500)),
+        }
 
     @app.get("/api/runs", tags=["Dashboard"])
     def get_runs(limit: int = 15) -> dict[str, Any]:
@@ -261,6 +272,59 @@ def create_app(
             return {"ok": True, "portfolio": summary.model_dump()}
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.api_route("/api/cron/snapshot", methods=["GET", "POST"], tags=["System"])
+    async def cron_snapshot(min_interval_minutes: int = 60) -> dict[str, Any]:
+        """Keep-alive & scheduled snapshot endpoint for external cron (e.g. cron-job.org).
+
+        Records a fresh KIS portfolio snapshot at most once per `min_interval_minutes`
+        (or once a new KST date starts, with a 5-minute hard anti-spam floor).
+        Always returns HTTP 200 so external cron jobs are not disabled during KIS maintenance.
+        """
+        interval = min(max(int(min_interval_minutes), 5), 1440)
+        now_utc = datetime.now(timezone.utc)
+        now_kst_date = now_utc.astimezone(KST).strftime("%Y-%m-%d")
+
+        latest = tool_service.db.get_latest_snapshot()
+        if latest and latest.get("timestamp"):
+            ts_str = str(latest["timestamp"]).strip()
+            if ts_str.endswith("Z"):
+                ts_str = ts_str[:-1] + "+00:00"
+            try:
+                last_dt = datetime.fromisoformat(ts_str)
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                elapsed_min = (now_utc - last_dt).total_seconds() / 60.0
+                last_kst_date = last_dt.astimezone(KST).strftime("%Y-%m-%d")
+                is_new_day = last_kst_date != now_kst_date
+                if elapsed_min < 5.0 or (not is_new_day and elapsed_min < interval):
+                    return {
+                        "ok": True,
+                        "recorded": False,
+                        "reason": "throttled",
+                        "min_interval_minutes": interval,
+                        "elapsed_minutes": round(elapsed_min, 1),
+                        "last_timestamp": latest["timestamp"],
+                        "total_equity_krw": latest.get("total_equity_krw"),
+                    }
+            except ValueError:
+                pass
+
+        try:
+            summary = await run_in_threadpool(tool_service.refresh_portfolio_snapshot)
+            return {
+                "ok": True,
+                "recorded": True,
+                "timestamp": summary.timestamp,
+                "total_equity_krw": summary.total_equity_krw,
+            }
+        except Exception as exc:
+            logger.warning("Cron portfolio snapshot skipped due to error: %s", exc)
+            return {
+                "ok": False,
+                "recorded": False,
+                "error": str(exc),
+            }
 
     @app.post("/api/kill-switch", tags=["Dashboard"])
     def set_kill_switch(payload: KillSwitchRequest) -> dict[str, Any]:

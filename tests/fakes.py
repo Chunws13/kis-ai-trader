@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from kis_ai_trader.config import DEFAULT_USD_KRW_RATE, Settings
+from kis_ai_trader.db import aggregate_daily_equity
 from kis_ai_trader.kis.utils import normalize_exchange_for_order, round_price_to_tick
 from kis_ai_trader.market.news import NewsFetcher
 from kis_ai_trader.models import (
@@ -322,6 +323,17 @@ class FakeDatabase:
     def get_equity_history(self, limit: int = 120) -> list[dict[str, Any]]:
         with self._lock:
             return [{k: v for k, v in s.items() if k != "positions"} for s in self._snapshots[-limit:]]
+
+    def get_daily_equity_history(self, days: int = 90) -> list[dict[str, Any]]:
+        clamped_days = min(max(int(days), 1), 365)
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=clamped_days)).isoformat()
+        with self._lock:
+            recent = [
+                {k: v for k, v in s.items() if k != "positions"}
+                for s in self._snapshots
+                if str(s.get("timestamp", "")) >= cutoff
+            ]
+        return aggregate_daily_equity(recent)
 
     def get_recent_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:

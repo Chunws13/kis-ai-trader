@@ -114,6 +114,18 @@
       font-size: 15px; font-weight: 700; margin-bottom: 12px;
     }
     .section-meta { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .chart-title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .seg-toggle {
+      display: inline-flex; align-items: center; gap: 2px;
+      background: var(--bg); border: 1px solid var(--border);
+      border-radius: 8px; padding: 2px;
+    }
+    .seg-btn {
+      border: none; background: transparent; color: var(--muted);
+      padding: 4px 10px; font-size: 12px; font-weight: 600; border-radius: 6px;
+    }
+    .seg-btn:hover:not(:disabled) { border-color: transparent; background: rgba(79,140,255,.12); color: var(--text); }
+    .seg-btn.active { background: var(--primary); color: #fff; }
     .chart-wrap { width: 100%; height: 220px; position: relative; }
     .risk-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
     .risk-item {
@@ -419,7 +431,8 @@
       .kpi-card-risk .kpi-sub .sub-item { display: inline; }
 
       .mid-grid { gap: 12px; margin-bottom: 14px; }
-      .chart-wrap { height: 175px; }
+      .chart-wrap { height: 185px; }
+      .seg-btn { padding: 6px 12px; font-size: 12px; min-height: 32px; }
 
       .risk-list { gap: 8px; }
       .risk-item { padding: 9px 10px; }
@@ -512,8 +525,14 @@
     <section class="mid-grid">
       <div class="card">
         <div class="section-title">
-          <span>자산 추이 (KRW 환산)</span>
-          <span class="section-meta" id="chart-meta">최근 스냅샷</span>
+          <div class="chart-title-group">
+            <span>자산 추이 (KRW 환산)</span>
+            <div class="seg-toggle" role="group" aria-label="자산 추이 보기 모드">
+              <button type="button" class="seg-btn active" id="btn-chart-daily" onclick="setChartMode('daily')">일별</button>
+              <button type="button" class="seg-btn" id="btn-chart-snapshot" onclick="setChartMode('snapshot')">스냅샷</button>
+            </div>
+          </div>
+          <span class="section-meta" id="chart-meta">일별 마감 기준</span>
         </div>
         <div class="chart-wrap" id="equity-chart"></div>
       </div>
@@ -698,7 +717,8 @@
   <div id="toast"></div>
 
   <script>
-    let state = { overview: null, equity: [], runs: [], orders: [], watchlist: [] };
+    let state = { overview: null, equityDaily: [], equitySnapshots: [], runs: [], orders: [], watchlist: [] };
+    let chartMode = "daily";
 
     function fmtKRW(v) {
       if (v === null || v === undefined || isNaN(v)) return "-";
@@ -756,18 +776,52 @@
       return data;
     }
 
+    function fmtShortDate(isoOrDate) {
+      if (!isoOrDate) return "";
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(isoOrDate))) {
+        return String(isoOrDate).slice(5).replace("-", "/");
+      }
+      const d = new Date(isoOrDate);
+      if (isNaN(d.getTime())) return String(isoOrDate).slice(0, 10);
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      return `${mm}/${dd}`;
+    }
+    function fmtShortDateTime(iso) {
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return String(iso).slice(5, 16);
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mi = String(d.getMinutes()).padStart(2, "0");
+      return `${mm}/${dd} ${hh}:${mi}`;
+    }
+    function setChartMode(mode) {
+      chartMode = mode === "snapshot" ? "snapshot" : "daily";
+      document.getElementById("btn-chart-daily").classList.toggle("active", chartMode === "daily");
+      document.getElementById("btn-chart-snapshot").classList.toggle("active", chartMode === "snapshot");
+      renderCurrentChart();
+    }
+    function renderCurrentChart() {
+      const items = chartMode === "daily" ? state.equityDaily : state.equitySnapshots;
+      renderEquityChart(items, chartMode);
+    }
+
     async function loadAll() {
       try {
-        const [overview, equity, runs, orders, watchlist] = await Promise.all([
+        const [overview, equityDaily, equitySnapshots, runs, orders, watchlist] = await Promise.all([
           api("/api/overview"),
-          api("/api/equity?limit=120"),
+          api("/api/equity?mode=daily&days=90"),
+          api("/api/equity?mode=snapshot&limit=120"),
           api("/api/runs?limit=15"),
           api("/api/orders?limit=60"),
           api("/api/watchlist"),
         ]);
         state = {
           overview,
-          equity: equity.items || [],
+          equityDaily: equityDaily.items || [],
+          equitySnapshots: equitySnapshots.items || [],
           runs: runs.items || [],
           orders: orders.items || [],
           watchlist: watchlist.items || [],
@@ -881,16 +935,17 @@
         `<div class="risk-item"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`
       ).join("");
 
-      renderEquityChart(state.equity);
+      renderCurrentChart();
       renderPositions(pf?.positions || []);
       renderRuns(state.runs);
       renderOrders(state.orders);
       renderWatchlist(state.watchlist);
     }
 
-    function renderEquityChart(items) {
+    function renderEquityChart(items, mode = "daily") {
       const wrap = document.getElementById("equity-chart");
       if (!items.length) {
+        document.getElementById("chart-meta").textContent = mode === "daily" ? "일별 기록 없음" : "스냅샷 없음";
         wrap.innerHTML = `<div class="empty">아직 자산 스냅샷 데이터가 없습니다.</div>`;
         return;
       }
@@ -901,22 +956,52 @@
       const yMin = minV - pad;
       const yMax = maxV + pad;
       const w = Math.max(280, Math.round(wrap.clientWidth || 780));
-      const h = Math.max(160, Math.round(wrap.clientHeight || 210));
-      const pl = 12, pr = 12, pt = 16, pb = 20;
+      const h = Math.max(165, Math.round(wrap.clientHeight || 210));
+      const pl = 12, pr = 12, pt = 18, pb = 28;
       const xStep = items.length > 1 ? (w - pl - pr) / (items.length - 1) : 0;
 
       const pts = vals.map((v, idx) => {
         const x = items.length > 1 ? pl + idx * xStep : w / 2;
         const y = pt + (1 - (v - yMin) / (yMax - yMin)) * (h - pt - pb);
-        return [x, y, v, items[idx].timestamp];
+        const label = mode === "daily"
+          ? (items[idx].date || fmtShortDate(items[idx].timestamp))
+          : fmtTime(items[idx].timestamp);
+        return [x, y, v, label, items[idx]];
       });
       const lineD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
       const areaD = `${lineD} L${pts[pts.length - 1][0].toFixed(1)},${(h - pb).toFixed(1)} L${pts[0][0].toFixed(1)},${(h - pb).toFixed(1)} Z`;
       const isUp = vals[vals.length - 1] >= vals[0];
       const stroke = isUp ? "#22c55e" : "#ef4444";
 
-      document.getElementById("chart-meta").textContent =
-        `스냅샷 ${items.length}건 · 최저 ${fmtKRW(minV)} / 최고 ${fmtKRW(maxV)}`;
+      if (mode === "daily") {
+        document.getElementById("chart-meta").textContent = items.length === 1
+          ? `일별 1일 (${pts[0][3]}) · ${fmtKRW(vals[0])}`
+          : `최근 ${items.length}일 (일별 마감) · 최저 ${fmtKRW(minV)} / 최고 ${fmtKRW(maxV)}`;
+      } else {
+        document.getElementById("chart-meta").textContent =
+          `스냅샷 ${items.length}건 · 최저 ${fmtKRW(minV)} / 최고 ${fmtKRW(maxV)}`;
+      }
+
+      const firstXLabel = mode === "daily"
+        ? fmtShortDate(items[0].date || items[0].timestamp)
+        : fmtShortDateTime(items[0].timestamp);
+      const lastXLabel = mode === "daily"
+        ? fmtShortDate(items[items.length - 1].date || items[items.length - 1].timestamp)
+        : fmtShortDateTime(items[items.length - 1].timestamp);
+      const midIdx = Math.floor((items.length - 1) / 2);
+      const midXLabel = items.length >= 3
+        ? (mode === "daily"
+            ? fmtShortDate(items[midIdx].date || items[midIdx].timestamp)
+            : fmtShortDateTime(items[midIdx].timestamp))
+        : "";
+
+      const axisLabels = items.length === 1
+        ? `<text x="${(w / 2).toFixed(1)}" y="${h - 8}" text-anchor="middle" fill="#8fa0c4" font-size="11">${esc(firstXLabel)}</text>`
+        : `
+          <text x="${pl}" y="${h - 8}" text-anchor="start" fill="#8fa0c4" font-size="11">${esc(firstXLabel)}</text>
+          ${midXLabel ? `<text x="${(w / 2).toFixed(1)}" y="${h - 8}" text-anchor="middle" fill="#8fa0c4" font-size="11">${esc(midXLabel)}</text>` : ""}
+          <text x="${w - pr}" y="${h - 8}" text-anchor="end" fill="#8fa0c4" font-size="11">${esc(lastXLabel)}</text>
+        `;
 
       wrap.innerHTML = `
         <svg viewBox="0 0 ${w} ${h}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet">
@@ -931,7 +1016,8 @@
           <line x1="${pl}" y1="${h - pb}" x2="${w - pr}" y2="${h - pb}" stroke="#263354"/>
           ${items.length > 1 ? `<path d="${areaD}" fill="url(#eqGrad)"/>` : ""}
           ${items.length > 1 ? `<path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
-          ${pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${items.length === 1 ? 5 : 3.2}" fill="${stroke}"><title>${fmtTime(p[3])}: ${fmtKRW(p[2])}</title></circle>`).join("")}
+          ${pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${items.length === 1 ? 5 : 3.4}" fill="${stroke}"><title>${esc(p[3])}: ${fmtKRW(p[2])}</title></circle>`).join("")}
+          ${axisLabels}
         </svg>
       `;
     }
@@ -1187,7 +1273,7 @@
     window.addEventListener("resize", () => {
       clearTimeout(window._chartResizeTimer);
       window._chartResizeTimer = setTimeout(() => {
-        if (state.equity.length) renderEquityChart(state.equity);
+        renderCurrentChart();
       }, 150);
     });
 
