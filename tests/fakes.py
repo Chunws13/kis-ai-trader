@@ -1,0 +1,474 @@
+from __future__ import annotations
+
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from kis_ai_trader.config import DEFAULT_USD_KRW_RATE, Settings
+from kis_ai_trader.kis.utils import normalize_exchange_for_order, round_price_to_tick
+from kis_ai_trader.market.news import NewsFetcher
+from kis_ai_trader.models import (
+    Market,
+    MarketAccount,
+    OHLCVBar,
+    OrderExecutionResult,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    PortfolioSummary,
+    Position,
+    Quote,
+    RiskCheckResult,
+    RiskConfig,
+    ToolCallTrace,
+    TradeDecision,
+    WatchlistItem,
+    utc_now_iso,
+)
+from kis_ai_trader.risk.manager import RiskManager
+from kis_ai_trader.tools_service import TradingToolService
+
+
+class FakeDatabase:
+    """In-memory repository double used strictly inside unit tests."""
+
+    backend_name = "supabase"
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._state: dict[str, str] = {}
+        self._risk_config = RiskConfig(updated_at=utc_now_iso())
+        self._watchlist: list[dict[str, Any]] = []
+        self._runs: list[dict[str, Any]] = []
+        self._decisions: list[dict[str, Any]] = []
+        self._orders: list[dict[str, Any]] = []
+        self._snapshots: list[dict[str, Any]] = []
+        self._seq = {"watchlist": 0, "runs": 0, "decisions": 0, "orders": 0, "snapshots": 0}
+
+    def _next_id(self, name: str) -> int:
+        self._seq[name] += 1
+        return self._seq[name]
+
+    def check_connection(self) -> dict[str, Any]:
+        return {"ok": True, "backend": "supabase"}
+
+    def get_state(self, key: str, default: str | None = None) -> str | None:
+        with self._lock:
+            return self._state.get(key, default)
+
+    def set_state(self, key: str, value: str) -> None:
+        with self._lock:
+            self._state[key] = value
+
+    def is_kill_switch_active(self) -> bool:
+        return (self.get_state("kill_switch", "false") or "false").lower() == "true"
+
+    def set_kill_switch(self, active: bool, reason: str = "") -> None:
+        self.set_state("kill_switch", "true" if active else "false")
+        self.set_state("kill_switch_reason", reason)
+
+    def get_kill_switch_status(self) -> dict[str, Any]:
+        return {"active": self.is_kill_switch_active(), "reason": self.get_state("kill_switch_reason", "") or ""}
+
+    def get_risk_config(self) -> RiskConfig:
+        with self._lock:
+            return self._risk_config.model_copy()
+
+    def update_risk_config(self, cfg: RiskConfig) -> RiskConfig:
+        with self._lock:
+            self._risk_config = cfg.model_copy(update={"updated_at": utc_now_iso()})
+            return self._risk_config.model_copy()
+
+    def get_or_set_daily_baseline_equity(self, date_str: str, current_equity_krw: float) -> float:
+        key = f"daily_baseline_equity_krw:{date_str}"
+        existing = self.get_state(key)
+        if existing is not None:
+            val = float(existing)
+            if val > 0:
+                return val
+        if current_equity_krw > 0:
+            self.set_state(key, f"{current_equity_krw:.2f}")
+        return current_equity_krw
+
+    def seed_watchlist_if_empty(self, items: list[dict[str, str]]) -> None:
+        with self._lock:
+            if self._watchlist:
+                return
+            for item in items:
+                self.upsert_watchlist_item(
+                    Market(item["market"].upper()),
+                    item["symbol"],
+                    item["exchange"],
+                    item.get("name", ""),
+                )
+
+    def list_watchlist(self, market: Market | None = None, enabled_only: bool = False) -> list[WatchlistItem]:
+        with self._lock:
+            rows = [
+                r
+                for r in self._watchlist
+                if (market is None or r["market"] == market.value) and (not enabled_only or r["enabled"])
+            ]
+            return [
+                WatchlistItem(
+                    id=r["id"],
+                    market=Market(r["market"]),
+                    symbol=r["symbol"],
+                    exchange=r["exchange"],
+                    name=r["name"],
+                    enabled=r["enabled"],
+                )
+                for r in rows
+            ]
+
+    def upsert_watchlist_item(
+        self,
+        market: Market,
+        symbol: str,
+        exchange: str,
+        name: str = "",
+        enabled: bool = True,
+    ) -> WatchlistItem:
+        sym = symbol.strip().upper()
+        ex = exchange.strip().upper() or ("KRX" if market == Market.KR else "NASD")
+        nm = name.strip() or sym
+        with self._lock:
+            for r in self._watchlist:
+                if r["market"] == market.value and r["symbol"] == sym:
+                    r.update({"exchange": ex, "name": nm, "enabled": enabled})
+                    return WatchlistItem(id=r["id"], market=market, symbol=sym, exchange=ex, name=nm, enabled=enabled)
+            row = {"id": self._next_id("watchlist"), "market": market.value, "symbol": sym, "exchange": ex, "name": nm, "enabled": enabled}
+            self._watchlist.append(row)
+            return WatchlistItem(id=row["id"], market=market, symbol=sym, exchange=ex, name=nm, enabled=enabled)
+
+    def toggle_watchlist_item(self, item_id: int, enabled: bool) -> bool:
+        with self._lock:
+            for r in self._watchlist:
+                if r["id"] == item_id:
+                    r["enabled"] = enabled
+                    return True
+            return False
+
+    def delete_watchlist_item(self, item_id: int) -> bool:
+        with self._lock:
+            before = len(self._watchlist)
+            self._watchlist = [r for r in self._watchlist if r["id"] != item_id]
+            return len(self._watchlist) < before
+
+    def create_agent_run(self, run_uid: str, markets: list[Market], mode: str, dry_run: bool, model_name: str) -> int:
+        with self._lock:
+            run_id = self._next_id("runs")
+            self._runs.append({
+                "id": run_id,
+                "run_uid": run_uid,
+                "started_at": utc_now_iso(),
+                "finished_at": None,
+                "markets": [m.value for m in markets],
+                "mode": mode,
+                "dry_run": bool(dry_run),
+                "model_name": model_name,
+                "status": "RUNNING",
+                "market_summary": "",
+                "tool_trace": [],
+                "error_message": None,
+            })
+            return run_id
+
+    def complete_agent_run(
+        self,
+        run_id: int,
+        status: str,
+        market_summary: str,
+        tool_trace: list[ToolCallTrace],
+        error_message: str | None = None,
+    ) -> None:
+        with self._lock:
+            for r in self._runs:
+                if r["id"] == run_id:
+                    r.update({
+                        "finished_at": utc_now_iso(),
+                        "status": status,
+                        "market_summary": market_summary,
+                        "tool_trace": [t.model_dump() for t in tool_trace],
+                        "error_message": error_message,
+                    })
+                    return
+
+    def record_decision(
+        self,
+        run_id: int,
+        decision: TradeDecision,
+        risk_result: RiskCheckResult,
+        execution_status: OrderStatus,
+    ) -> int:
+        with self._lock:
+            dec_id = self._next_id("decisions")
+            self._decisions.append({
+                "id": dec_id,
+                "run_id": run_id,
+                "created_at": utc_now_iso(),
+                "market": decision.market.value,
+                "symbol": decision.symbol.upper(),
+                "exchange": decision.exchange.upper(),
+                "name": decision.name or decision.symbol.upper(),
+                "action": decision.action.value,
+                "quantity": decision.quantity,
+                "order_type": decision.order_type.value,
+                "limit_price": decision.limit_price,
+                "confidence": decision.confidence,
+                "stop_loss_price": decision.stop_loss_price,
+                "take_profit_price": decision.take_profit_price,
+                "reasoning": decision.reasoning,
+                "key_factors": list(decision.key_factors),
+                "risk_approved": bool(risk_result.approved),
+                "risk_reasons": list(risk_result.reasons),
+                "execution_status": execution_status.value,
+            })
+            return dec_id
+
+    def record_order(
+        self,
+        run_id: int | None,
+        decision_id: int | None,
+        market: Market,
+        symbol: str,
+        exchange: str,
+        name: str,
+        side: OrderSide,
+        quantity: int,
+        order_type: str,
+        price: float,
+        currency: str,
+        mode: str,
+        dry_run: bool,
+        result: OrderExecutionResult,
+    ) -> int:
+        with self._lock:
+            ord_id = self._next_id("orders")
+            self._orders.append({
+                "id": ord_id,
+                "run_id": run_id,
+                "decision_id": decision_id,
+                "created_at": utc_now_iso(),
+                "market": market.value,
+                "symbol": symbol.upper(),
+                "exchange": exchange.upper(),
+                "name": name or symbol.upper(),
+                "side": side.value,
+                "quantity": quantity,
+                "order_type": order_type,
+                "price": price,
+                "amount": round(price * quantity, 2),
+                "currency": currency,
+                "status": result.status.value,
+                "mode": mode,
+                "dry_run": bool(dry_run),
+                "kis_order_no": result.kis_order_no,
+                "message": result.message,
+                "raw_response": result.raw_response,
+            })
+            return ord_id
+
+    def record_portfolio_snapshot(self, summary: PortfolioSummary) -> int:
+        with self._lock:
+            snap_id = self._next_id("snapshots")
+            self._snapshots.append({
+                "id": snap_id,
+                "timestamp": summary.timestamp,
+                "mode": summary.mode,
+                "dry_run": bool(summary.dry_run),
+                "kr_cash": summary.kr.cash_available,
+                "kr_stock_eval": summary.kr.stock_eval_amount,
+                "kr_total": summary.kr.total_eval_amount,
+                "kr_pnl": summary.kr.unrealized_pnl,
+                "us_cash": summary.us.cash_available,
+                "us_stock_eval": summary.us.stock_eval_amount,
+                "us_total": summary.us.total_eval_amount,
+                "us_pnl": summary.us.unrealized_pnl,
+                "usd_krw_rate": summary.usd_krw_rate,
+                "total_equity_krw": summary.total_equity_krw,
+                "positions": [p.model_dump() for p in [*summary.kr.positions, *summary.us.positions]],
+            })
+            return snap_id
+
+    def count_orders_since(self, since_iso: str, statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN")) -> int:
+        with self._lock:
+            return sum(1 for o in self._orders if o["created_at"] >= since_iso and o["status"] in statuses)
+
+    def has_recent_order_for_symbol(
+        self,
+        market: Market,
+        symbol: str,
+        within_minutes: int,
+        statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN"),
+    ) -> bool:
+        if within_minutes <= 0:
+            return False
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=within_minutes)).isoformat()
+        with self._lock:
+            return any(
+                o["market"] == market.value
+                and o["symbol"] == symbol.upper()
+                and o["created_at"] >= cutoff
+                and o["status"] in statuses
+                for o in self._orders
+            )
+
+    def get_latest_snapshot(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._snapshots[-1]) if self._snapshots else None
+
+    def get_equity_history(self, limit: int = 120) -> list[dict[str, Any]]:
+        with self._lock:
+            return [{k: v for k, v in s.items() if k != "positions"} for s in self._snapshots[-limit:]]
+
+    def get_recent_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {**dict(r), "decisions": [dict(d) for d in self._decisions if d["run_id"] == r["id"]]}
+                for r in reversed(self._runs[-limit:])
+            ]
+
+    def get_recent_orders(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(o) for o in reversed(self._orders[-limit:])]
+
+
+class FakeBroker:
+    """Minimal broker double for offline unit tests."""
+
+    _PRICES = {
+        ("KR", "005930"): ("삼성전자", 72_500.0, "KRX"),
+        ("KR", "000660"): ("SK하이닉스", 198_000.0, "KRX"),
+        ("KR", "035420"): ("NAVER", 205_000.0, "KRX"),
+        ("US", "AAPL"): ("Apple", 228.50, "NASD"),
+        ("US", "NVDA"): ("NVIDIA", 136.80, "NASD"),
+        ("US", "MSFT"): ("Microsoft", 425.20, "NASD"),
+    }
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.kr_cash = 10_000_000.0
+        self.us_cash = 10_000.0
+
+    def get_quote(self, market: Market, symbol: str, exchange: str = "") -> Quote:
+        name, price, ex = self._PRICES.get(
+            (market.value, symbol.upper()),
+            (symbol.upper(), 50_000.0 if market == Market.KR else 100.0, normalize_exchange_for_order(market, exchange)),
+        )
+        return Quote(
+            market=market,
+            symbol=symbol.upper(),
+            exchange=ex,
+            name=name,
+            price=price,
+            change=1.0,
+            change_pct=0.5,
+            volume=1_000_000,
+            currency="KRW" if market == Market.KR else "USD",
+        )
+
+    def get_daily_ohlcv(self, market: Market, symbol: str, exchange: str = "", days: int = 90) -> list[OHLCVBar]:
+        quote = self.get_quote(market, symbol, exchange)
+        start = datetime(2026, 1, 2, tzinfo=timezone.utc).date()
+        bars: list[OHLCVBar] = []
+        p = quote.price * 0.9
+        for i in range(days):
+            p = round(p * (1.002 if i % 3 != 0 else 0.998), 2 if market == Market.US else 0)
+            bars.append(
+                OHLCVBar(
+                    date=(start + timedelta(days=i)).isoformat(),
+                    open=p,
+                    high=round(p * 1.01, 2),
+                    low=round(p * 0.99, 2),
+                    close=p,
+                    volume=1_000_000,
+                )
+            )
+        return bars
+
+    def get_portfolio_summary(self, enabled_markets: list[Market] | None = None) -> PortfolioSummary:
+        kr_pos = Position(
+            market=Market.KR,
+            symbol="005930",
+            exchange="KRX",
+            name="삼성전자",
+            quantity=10,
+            avg_price=70_000.0,
+            current_price=72_500.0,
+            eval_amount=725_000.0,
+            profit_loss=25_000.0,
+            profit_loss_pct=3.57,
+            currency="KRW",
+        )
+        kr = MarketAccount(
+            market=Market.KR,
+            currency="KRW",
+            cash_available=self.kr_cash,
+            stock_eval_amount=725_000.0,
+            total_eval_amount=self.kr_cash + 725_000.0,
+            unrealized_pnl=25_000.0,
+            unrealized_pnl_pct=3.57,
+            positions=[kr_pos],
+        )
+        us = MarketAccount(
+            market=Market.US,
+            currency="USD",
+            cash_available=self.us_cash,
+            stock_eval_amount=0.0,
+            total_eval_amount=self.us_cash,
+        )
+        fx = DEFAULT_USD_KRW_RATE
+        return PortfolioSummary(
+            mode="real",
+            dry_run=self.settings.dry_run,
+            usd_krw_rate=fx,
+            kr=kr,
+            us=us,
+            total_equity_krw=round(kr.total_eval_amount + us.total_eval_amount * fx, 0),
+        )
+
+    def place_order(
+        self,
+        market: Market,
+        symbol: str,
+        exchange: str,
+        side: OrderSide,
+        quantity: int,
+        order_type: OrderType,
+        price: float,
+        *,
+        slippage_pct: float = 0.5,
+    ) -> OrderExecutionResult:
+        exec_price = round_price_to_tick(market, price, side=side)
+        status = OrderStatus.DRY_RUN if self.settings.dry_run else OrderStatus.SUBMITTED
+        return OrderExecutionResult(
+            status=status,
+            kis_order_no=f"TEST-{int(time.time() * 1000)}",
+            message="테스트 주문 처리 완료",
+            executed_price=exec_price,
+            quantity=quantity,
+        )
+
+    def check_connection(self) -> dict[str, Any]:
+        return {"ok": True, "mode": "real"}
+
+
+class OfflineNewsFetcher(NewsFetcher):
+    def fetch_stock_news(self, market, symbol, name="", limit=5):
+        return []
+
+
+def build_test_service(settings: Settings, risk_config: RiskConfig | None = None) -> TradingToolService:
+    db = FakeDatabase()
+    if risk_config is not None:
+        db.update_risk_config(risk_config)
+    broker = FakeBroker(settings)
+    return TradingToolService(
+        settings=settings,
+        db=db,
+        broker=broker,
+        risk_manager=RiskManager(settings, db),
+        news_fetcher=OfflineNewsFetcher(),
+    )

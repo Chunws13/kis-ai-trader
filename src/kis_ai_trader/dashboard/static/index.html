@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KIS AI Trader · Gemini 자율 매매 콘솔</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #131a2e;
+      --surface-2: #19223b;
+      --border: #263354;
+      --text: #e6ecf8;
+      --muted: #8fa0c4;
+      --primary: #4f8cff;
+      --primary-hover: #3b7bff;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --purple: #a78bfa;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .container { max-width: 1420px; margin: 0 auto; padding: 20px 24px 60px; }
+
+    /* Header */
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin-bottom: 18px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-icon {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: linear-gradient(135deg, #4f8cff, #7c3aed);
+      display: grid; place-items: center; font-weight: 800; font-size: 16px; color: #fff;
+    }
+    .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand small { color: var(--muted); font-size: 12px; display: block; }
+    .badges, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+    }
+    .pill.green { border-color: rgba(34,197,94,.4); color: #86efac; background: rgba(34,197,94,.12); }
+    .pill.red { border-color: rgba(239,68,68,.4); color: #fca5a5; background: rgba(239,68,68,.14); }
+    .pill.amber { border-color: rgba(245,158,11,.45); color: #fde68a; background: rgba(245,158,11,.12); }
+    .pill.blue { border-color: rgba(79,140,255,.45); color: #93c5fd; background: rgba(79,140,255,.14); }
+    .pill.purple { border-color: rgba(167,139,250,.45); color: #ddd6fe; background: rgba(167,139,250,.14); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+    button {
+      cursor: pointer; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--surface-2); color: var(--text);
+      padding: 7px 13px; font-size: 13px; font-weight: 600; transition: .15s;
+    }
+    button:hover:not(:disabled) { border-color: var(--primary); background: #212d4e; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+    button.primary:hover:not(:disabled) { background: var(--primary-hover); }
+    button.danger { background: rgba(239,68,68,.16); border-color: rgba(239,68,68,.55); color: #fca5a5; }
+    button.danger.active { background: var(--red); border-color: var(--red); color: #fff; }
+    button.success { background: rgba(34,197,94,.16); border-color: rgba(34,197,94,.5); color: #86efac; }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px; margin-bottom: 18px;
+    }
+    @media (max-width: 1024px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 600px) { .kpi-grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 16px 18px;
+    }
+    .kpi-label { color: var(--muted); font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+    .kpi-value { font-size: 23px; font-weight: 700; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 6px; }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+
+    /* Chart + Risk Grid */
+    .mid-grid { display: grid; grid-template-columns: 2fr 1fr; gap: 14px; margin-bottom: 18px; }
+    @media (max-width: 980px) { .mid-grid { grid-template-columns: 1fr; } }
+    .section-title {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 15px; font-weight: 700; margin-bottom: 12px;
+    }
+    .chart-wrap { width: 100%; height: 220px; position: relative; }
+    .risk-list { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .risk-item {
+      background: var(--surface-2); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px 12px;
+    }
+    .risk-item .k { font-size: 11px; color: var(--muted); }
+    .risk-item .v { font-size: 14px; font-weight: 700; margin-top: 2px; }
+
+    /* Tabs */
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+    .tab-btn {
+      padding: 8px 16px; border-radius: 9px; background: var(--surface);
+      border: 1px solid var(--border); color: var(--muted); font-weight: 600;
+    }
+    .tab-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    th { color: var(--muted); font-size: 12px; font-weight: 600; background: rgba(255,255,255,.02); }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr:hover td { background: rgba(79,140,255,.05); }
+    .empty { text-align: center; color: var(--muted); padding: 28px 12px; font-size: 13px; }
+
+    /* AI Runs & Decisions */
+    .run-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 16px 18px; margin-bottom: 14px;
+    }
+    .run-header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 10px; margin-bottom: 10px;
+    }
+    .run-summary {
+      background: var(--surface-2); border-left: 3px solid var(--primary);
+      padding: 10px 14px; border-radius: 6px; font-size: 13px; margin-bottom: 12px;
+      white-space: pre-wrap;
+    }
+    .decision-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
+    .decision-card {
+      background: var(--surface-2); border: 1px solid var(--border);
+      border-radius: 10px; padding: 13px 14px;
+    }
+    .decision-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .action-badge {
+      padding: 3px 9px; border-radius: 6px; font-size: 11px; font-weight: 700;
+    }
+    .action-BUY { background: rgba(34,197,94,.2); color: #86efac; }
+    .action-SELL { background: rgba(239,68,68,.2); color: #fca5a5; }
+    .action-HOLD { background: rgba(143,160,196,.18); color: #cbd5e1; }
+    .conf-bar { height: 5px; background: #0f172a; border-radius: 99px; overflow: hidden; margin: 6px 0 8px; }
+    .conf-fill { height: 100%; background: linear-gradient(90deg, #4f8cff, #22c55e); }
+    .reasoning { font-size: 12.5px; color: #d7e1f4; margin-bottom: 8px; line-height: 1.55; }
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
+    .chip {
+      font-size: 11px; padding: 2px 7px; border-radius: 5px;
+      background: rgba(79,140,255,.12); color: #bfdbfe; border: 1px solid rgba(79,140,255,.25);
+    }
+    .risk-note { font-size: 11.5px; padding: 6px 8px; border-radius: 6px; margin-top: 6px; }
+    .risk-note.ok { background: rgba(34,197,94,.1); color: #86efac; }
+    .risk-note.reject { background: rgba(239,68,68,.12); color: #fca5a5; }
+    details.trace { margin-top: 12px; }
+    details.trace summary {
+      cursor: pointer; font-size: 12.5px; color: var(--muted); font-weight: 600;
+      user-select: none; padding: 6px 0;
+    }
+    .trace-list { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .trace-item {
+      background: #0d1427; border: 1px solid var(--border); border-radius: 7px;
+      padding: 8px 10px; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px;
+    }
+    .trace-item .t-head { color: #93c5fd; font-weight: 700; margin-bottom: 4px; }
+    .trace-item .t-body { color: #94a3b8; word-break: break-all; max-height: 90px; overflow: auto; }
+
+    /* Watchlist Form */
+    .wl-form {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;
+      background: var(--surface-2); padding: 12px; border-radius: 10px; border: 1px solid var(--border);
+    }
+    .wl-form select, .wl-form input {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 7px 10px; font-size: 13px;
+    }
+
+    /* Toast */
+    #toast {
+      position: fixed; bottom: 20px; right: 20px; z-index: 999;
+      background: #1e293b; color: #f8fafc; border: 1px solid var(--primary);
+      padding: 11px 16px; border-radius: 10px; font-size: 13px; font-weight: 600;
+      box-shadow: 0 10px 25px rgba(0,0,0,.45); display: none; max-width: 420px;
+    }
+    .banner-warn {
+      background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.45);
+      color: #fde68a; border-radius: 10px; padding: 10px 14px; font-size: 12.5px;
+      margin-bottom: 14px; display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="brand-icon">AI</div>
+        <div>
+          <h1>KIS AI Trader</h1>
+          <small>한국투자증권 Open API · MCP / REST Tool 서버 &amp; AI 매매 콘솔</small>
+        </div>
+      </div>
+
+      <div class="badges" id="status-badges"></div>
+
+      <div class="actions">
+        <button class="primary" onclick="refreshPortfolio()">잔고 새로고침</button>
+        <button onclick="window.open('/docs', '_blank')">REST API 문서</button>
+        <button class="danger" id="btn-kill" onclick="toggleKillSwitch()">긴급 매매 중지</button>
+      </div>
+    </header>
+
+    <div class="banner-warn" id="setup-banner"></div>
+
+    <section class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">총 추정 자산 (원화 환산)</div>
+        <div class="kpi-value" id="kpi-total-krw">-</div>
+        <div class="kpi-sub" id="kpi-fx-rate">환율 기준: -</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">국내 주식 (KRX)</div>
+        <div class="kpi-value" id="kpi-kr-total">-</div>
+        <div class="kpi-sub" id="kpi-kr-detail">예수금 - · 평가손익 -</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">미국 주식 (US)</div>
+        <div class="kpi-value" id="kpi-us-total">-</div>
+        <div class="kpi-sub" id="kpi-us-detail">예수금 - · 평가손익 -</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">일일 리스크 현황</div>
+        <div class="kpi-value" id="kpi-daily-pnl">-</div>
+        <div class="kpi-sub" id="kpi-daily-orders">오늘 주문 - / -</div>
+      </div>
+    </section>
+
+    <section class="mid-grid">
+      <div class="card">
+        <div class="section-title">
+          <span>자산 추이 (KRW 환산)</span>
+          <span style="font-size:12px; color:var(--muted)" id="chart-meta">최근 스냅샷</span>
+        </div>
+        <div class="chart-wrap" id="equity-chart"></div>
+      </div>
+      <div class="card">
+        <div class="section-title">
+          <span>결정론적 리스크 가드레일 <small style="color:var(--muted); font-weight:500" id="db-status-note">(DB 관리)</small></span>
+          <button id="btn-edit-risk" onclick="toggleRiskEditor()" style="padding:4px 10px; font-size:12px;">한도 편집</button>
+        </div>
+        <div class="risk-list" id="risk-grid"></div>
+        <form id="risk-edit-form" onsubmit="saveRiskConfig(event)" style="display:none; margin-top:8px;">
+          <div class="risk-list">
+            <div class="risk-item"><div class="k">국내 1회 최대 주문 (원)</div><input id="rf-krw" type="number" step="10000" min="1000" required style="width:100%; margin-top:4px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px;" /></div>
+            <div class="risk-item"><div class="k">미국 1회 최대 주문 ($)</div><input id="rf-usd" type="number" step="10" min="1" required style="width:100%; margin-top:4px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px;" /></div>
+            <div class="risk-item"><div class="k">종목당 최대 비중 (%)</div><input id="rf-weight" type="number" step="1" min="1" max="100" required style="width:100%; margin-top:4px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px;" /></div>
+            <div class="risk-item"><div class="k">시장별 최대 보유수</div><input id="rf-pos" type="number" step="1" min="1" max="50" required style="width:100%; margin-top:4px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px;" /></div>
+            <div class="risk-item"><div class="k">일일 손실 차단선 (%)</div><input id="rf-loss" type="number" step="0.5" min="0.5" max="50" required style="width:100%; margin-top:4px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px;" /></div>
+            <div class="risk-item"><div class="k">일일 최대 주문 횟수</div><input id="rf-orders" type="number" step="1" min="1" max="200" required style="width:100%; margin-top:4px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px;" /></div>
+            <div class="risk-item"><div class="k">동일종목 쿨다운 (분)</div><input id="rf-cd" type="number" step="5" min="0" max="1440" required style="width:100%; margin-top:4px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px;" /></div>
+            <div class="risk-item"><div class="k">최소 AI 신뢰도 (0~1)</div><input id="rf-conf" type="number" step="0.05" min="0" max="1" required style="width:100%; margin-top:4px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px;" /></div>
+            <div class="risk-item"><div class="k">미국 슬리피지 (%)</div><input id="rf-slip" type="number" step="0.1" min="0" max="5" required style="width:100%; margin-top:4px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px;" /></div>
+            <div class="risk-item"><div class="k">장외 실행 허용</div><select id="rf-off" style="width:100%; margin-top:4px; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px;"><option value="false">정규장만</option><option value="true">허용</option></select></div>
+          </div>
+          <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:10px;">
+            <button type="button" onclick="toggleRiskEditor(false)">취소</button>
+            <button type="submit" class="primary">DB에 저장</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab-btn active" onclick="switchTab('positions', this)">보유 종목</button>
+      <button class="tab-btn" onclick="switchTab('decisions', this)">AI 판단 근거 &amp; 도구 추적</button>
+      <button class="tab-btn" onclick="switchTab('orders', this)">주문 / 체결 내역</button>
+      <button class="tab-btn" onclick="switchTab('watchlist', this)">관심 종목 관리</button>
+      <button class="tab-btn" onclick="switchTab('connect', this)">MCP / 에이전트 연동</button>
+    </nav>
+
+    <section id="tab-positions" class="tab-panel active card">
+      <div class="section-title">
+        <span>보유 포지션 (국내 + 미국)</span>
+        <span style="font-size:12px; color:var(--muted)" id="positions-updated"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>시장</th>
+              <th>종목</th>
+              <th>거래소</th>
+              <th class="num">보유 수량</th>
+              <th class="num">평균 단가</th>
+              <th class="num">현재가</th>
+              <th class="num">평가 금액</th>
+              <th class="num">평가 손익</th>
+              <th class="num">수익률</th>
+            </tr>
+          </thead>
+          <tbody id="positions-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-decisions" class="tab-panel">
+      <div id="runs-container"></div>
+    </section>
+
+    <section id="tab-orders" class="tab-panel card">
+      <div class="section-title"><span>주문 및 리스크 검증 이력</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>시각</th>
+              <th>시장</th>
+              <th>종목</th>
+              <th>구분</th>
+              <th class="num">수량</th>
+              <th class="num">주문가</th>
+              <th class="num">주문금액</th>
+              <th>상태</th>
+              <th>주문번호</th>
+              <th>메시지</th>
+            </tr>
+          </thead>
+          <tbody id="orders-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-watchlist" class="tab-panel card">
+      <div class="section-title"><span>AI 감시 관심 종목 (Watchlist)</span></div>
+      <form class="wl-form" onsubmit="addWatchlist(event)">
+        <select id="wl-market" onchange="syncDefaultExchange()">
+          <option value="KR">KR (국내)</option>
+          <option value="US">US (미국)</option>
+        </select>
+        <input id="wl-symbol" placeholder="종목코드 (예: 005930 / TSLA)" required />
+        <select id="wl-exchange">
+          <option value="KRX">KRX</option>
+          <option value="NASD">NASD</option>
+          <option value="NYSE">NYSE</option>
+          <option value="AMEX">AMEX</option>
+        </select>
+        <input id="wl-name" placeholder="종목명 (예: 삼성전자 / Tesla)" />
+        <button class="primary" type="submit">종목 추가</button>
+      </form>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>시장</th>
+              <th>종목코드</th>
+              <th>거래소</th>
+              <th>종목명</th>
+              <th>상태</th>
+              <th>작업</th>
+            </tr>
+          </thead>
+          <tbody id="watchlist-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-connect" class="tab-panel card">
+      <div class="section-title">
+        <span>MCP 서버 &amp; REST Tool API 연동 가이드 (Gemini / Antigravity / 웹 에이전트)</span>
+        <a href="/docs" target="_blank" style="color:var(--primary); font-size:13px; text-decoration:none; font-weight:600">OpenAPI Swagger 문서 열기 ↗</a>
+      </div>
+      <p style="font-size:13px; color:var(--muted); margin-bottom:14px;">
+        별도의 유료 <code>GEMINI_API_KEY</code> 없이도 Antigravity, Gemini CLI, 웹 MCP 에이전트가 아래 엔드포인트를 통해
+        한국투자증권 시세·지표·뉴스·잔고를 조회하고 리스크 가드레일 검증 후 안전하게 매매할 수 있습니다.
+      </p>
+      <div class="risk-list" style="margin-bottom:16px;">
+        <div class="risk-item">
+          <div class="k">Streamable HTTP MCP 엔드포인트</div>
+          <div class="v" id="mcp-http-url" style="font-family:monospace; font-size:13px;">-</div>
+        </div>
+        <div class="risk-item">
+          <div class="k">REST Tool API 기본 경로</div>
+          <div class="v" id="rest-tools-url" style="font-family:monospace; font-size:13px;">-</div>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:14px;">
+        <div class="card" style="background:var(--surface-2);">
+          <div class="section-title">
+            <span style="font-size:13.5px;">① Gemini 웹 "MCP 서버에 연결" 입력값</span>
+            <button onclick="copyPre('mcp-http-snippet')">복사</button>
+          </div>
+          <pre id="mcp-http-snippet" style="font-size:11.5px; color:#cbd5e1; overflow:auto; background:#0b1020; padding:12px; border-radius:8px; border:1px solid var(--border);"></pre>
+        </div>
+        <div class="card" style="background:var(--surface-2);">
+          <div class="section-title">
+            <span style="font-size:13.5px;">② MCP JSON 설정 (클라이언트용)</span>
+            <button onclick="copyPre('mcp-stdio-snippet')">복사</button>
+          </div>
+          <pre id="mcp-stdio-snippet" style="font-size:11.5px; color:#cbd5e1; overflow:auto; background:#0b1020; padding:12px; border-radius:8px; border:1px solid var(--border);"></pre>
+        </div>
+      </div>
+
+      <div class="card" style="background:var(--surface-2); margin-top:14px;">
+        <div class="section-title">
+          <span style="font-size:13.5px;">③ AI 에이전트에게 바로 붙여넣는 매매 점검 지시 프롬프트</span>
+          <button onclick="copyPre('agent-prompt-snippet')">복사</button>
+        </div>
+        <pre id="agent-prompt-snippet" style="font-size:12px; color:#e2e8f0; white-space:pre-wrap; background:#0b1020; padding:12px; border-radius:8px; border:1px solid var(--border);">kis-ai-trader MCP 도구를 사용해 국내(KR) 및 미국(US) 주식 포트폴리오를 점검해 주세요.
+1. get_portfolio_summary, get_market_status, get_watchlist_quotes로 계좌 잔고, 보유종목, 리스크 한도, 현재가를 확인하세요.
+2. 보유종목과 관심종목 중 주목할 종목을 get_stock_technical_analysis와 get_stock_news로 분석하세요.
+3. 매수/매도 후보가 있으면 반드시 preview_order_risk로 리스크 한도를 사전 확인한 뒤 execute_trade를 호출하세요.
+4. 진입 근거가 부족하면 무리하게 매매하지 말고 execute_trade(action="HOLD")로 판단 근거를 대시보드에 기록해 주세요.</pre>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast"></div>
+
+  <script>
+    let state = { overview: null, equity: [], runs: [], orders: [], watchlist: [] };
+
+    function fmtKRW(v) {
+      if (v === null || v === undefined || isNaN(v)) return "-";
+      return Math.round(Number(v)).toLocaleString("ko-KR") + "원";
+    }
+    function fmtUSD(v) {
+      if (v === null || v === undefined || isNaN(v)) return "-";
+      return "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    function fmtPrice(v, currency) {
+      if (v === null || v === undefined) return "-";
+      return currency === "USD" ? fmtUSD(v) : fmtKRW(v);
+    }
+    function fmtTime(iso) {
+      if (!iso) return "-";
+      const d = new Date(iso);
+      return isNaN(d.getTime()) ? iso : d.toLocaleString("ko-KR", { hour12: false });
+    }
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+    function toast(msg, isErr = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.borderColor = isErr ? "#ef4444" : "#4f8cff";
+      el.style.display = "block";
+      clearTimeout(window._toastTimer);
+      window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 4200);
+    }
+
+    function switchTab(name, btn) {
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById("tab-" + name).classList.add("active");
+    }
+
+    function syncDefaultExchange() {
+      const m = document.getElementById("wl-market").value;
+      document.getElementById("wl-exchange").value = m === "KR" ? "KRX" : "NASD";
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { "Content-Type": "application/json" },
+        ...opts,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function loadAll() {
+      try {
+        const [overview, equity, runs, orders, watchlist] = await Promise.all([
+          api("/api/overview"),
+          api("/api/equity?limit=120"),
+          api("/api/runs?limit=15"),
+          api("/api/orders?limit=60"),
+          api("/api/watchlist"),
+        ]);
+        state = {
+          overview,
+          equity: equity.items || [],
+          runs: runs.items || [],
+          orders: orders.items || [],
+          watchlist: watchlist.items || [],
+        };
+        render();
+      } catch (e) {
+        toast("데이터 로드 실패: " + e.message, true);
+      }
+    }
+
+    function render() {
+      const ov = state.overview;
+      if (!ov) return;
+      const cfg = ov.config;
+      const pf = ov.portfolio;
+      const risk = ov.risk || {};
+      const mh = ov.market_hours || {};
+
+      const dbPill = cfg.db_backend === "supabase"
+        ? `<span class="pill green">DB: Supabase</span>`
+        : `<span class="pill amber">DB: Test</span>`;
+      const oauthPill = cfg.oauth_enabled
+        ? `<span class="pill green">MCP OAuth 2.0 보호</span>`
+        : `<span class="pill amber">MCP OAuth 대기</span>`;
+      const badges = [
+        `<span class="pill red"><span class="dot"></span>실전투자 (REAL)</span>`,
+        cfg.dry_run ? `<span class="pill amber">DRY-RUN (주문 미전송)</span>` : `<span class="pill green">실주문 활성</span>`,
+        dbPill,
+        oauthPill,
+        `<span class="pill ${mh.KR?.is_open ? 'green' : ''}">KR ${esc(mh.KR?.label || '-')}</span>`,
+        `<span class="pill ${mh.US?.is_open ? 'green' : ''}">US ${esc(mh.US?.label || '-')}</span>`,
+      ];
+      if (ov.kill_switch?.active) {
+        badges.push(`<span class="pill red">KILL SWITCH 활성</span>`);
+      }
+      document.getElementById("status-badges").innerHTML = badges.join("");
+      document.getElementById("db-status-note").textContent =
+        cfg.db_backend === "supabase" ? "(Supabase DB)" : "(Test DB)";
+
+      const warns = [];
+      if (cfg.supabase_url && !cfg.has_supabase_credentials) {
+        const ref = cfg.supabase_project_id || "";
+        warns.push(`Supabase(${cfg.supabase_url}) Secret Key가 미설정 상태입니다.` + (ref ? ` [프로젝트 ID: ${ref}]` : ""));
+      }
+      if (!cfg.oauth_enabled) {
+        warns.push("MCP_PUBLIC_URL(배포된 https:// 도메인)이 설정되면 Gemini 웹용 OAuth 2.0 보호가 자동 활성화됩니다.");
+      }
+      const banner = document.getElementById("setup-banner");
+      if (warns.length) {
+        banner.textContent = "안내: " + warns.join(" ");
+        banner.style.display = "block";
+      } else {
+        banner.style.display = "none";
+      }
+
+      const baseOrigin = cfg.mcp_public_url || window.location.origin;
+      const mcpHttpUrl = baseOrigin.replace(/\/$/, "") + (cfg.mcp_http_path || "/mcp");
+      const restUrl = baseOrigin.replace(/\/$/, "") + "/api/tools";
+      document.getElementById("mcp-http-url").textContent = mcpHttpUrl;
+      document.getElementById("rest-tools-url").textContent = restUrl;
+      document.getElementById("mcp-http-snippet").textContent = [
+        `MCP 서버 URL : ${mcpHttpUrl}`,
+        `클라이언트 ID : ${cfg.oauth_client_id || "(환경변수 MCP_OAUTH_CLIENT_ID 설정 필요)"}`,
+        `클라이언트 비밀번호 : (.env / 클라우드 환경변수의 MCP_OAUTH_CLIENT_SECRET)`,
+        `브라우저 승인 비밀번호 : (.env / 클라우드 환경변수의 MCP_OAUTH_ADMIN_PASSWORD)`,
+      ].join("\n");
+      document.getElementById("mcp-stdio-snippet").textContent = JSON.stringify(
+        { mcpServers: { "kis-ai-trader": { url: mcpHttpUrl } } },
+        null,
+        2
+      );
+
+      // Kill Switch button
+      const killBtn = document.getElementById("btn-kill");
+      killBtn.classList.toggle("active", !!ov.kill_switch?.active);
+      killBtn.textContent = ov.kill_switch?.active ? "긴급 중지 해제" : "긴급 매매 중지";
+
+      // KPIs
+      if (pf) {
+        document.getElementById("kpi-total-krw").textContent = fmtKRW(pf.total_equity_krw);
+        document.getElementById("kpi-fx-rate").textContent = `적용 환율: 1 USD = ${Number(pf.usd_krw_rate).toLocaleString("ko-KR")}원`;
+        document.getElementById("kpi-kr-total").textContent = fmtKRW(pf.kr_total);
+        document.getElementById("kpi-kr-detail").innerHTML =
+          `예수금 ${fmtKRW(pf.kr_cash)} · 손익 <span class="${pf.kr_pnl >= 0 ? 'pos' : 'neg'}">${pf.kr_pnl >= 0 ? '+' : ''}${fmtKRW(pf.kr_pnl)}</span>`;
+        document.getElementById("kpi-us-total").textContent = fmtUSD(pf.us_total);
+        document.getElementById("kpi-us-detail").innerHTML =
+          `예수금 ${fmtUSD(pf.us_cash)} · 손익 <span class="${pf.us_pnl >= 0 ? 'pos' : 'neg'}">${pf.us_pnl >= 0 ? '+' : ''}${fmtUSD(pf.us_pnl)}</span>`;
+        document.getElementById("positions-updated").textContent = `기준 시각: ${fmtTime(pf.timestamp)}`;
+      }
+      const dp = Number(risk.daily_change_pct || 0);
+      const dpEl = document.getElementById("kpi-daily-pnl");
+      dpEl.textContent = `${dp >= 0 ? "+" : ""}${dp.toFixed(2)}%`;
+      dpEl.className = "kpi-value " + (dp >= 0 ? "pos" : "neg");
+      document.getElementById("kpi-daily-orders").textContent =
+        `오늘 주문 ${risk.today_orders ?? 0} / ${risk.max_daily_orders ?? "-"}회 · 손실한도 -${risk.max_daily_loss_pct ?? "-"}%`;
+
+      // Risk Grid
+      const riskItems = [
+        ["국내 1회 최대 주문", fmtKRW(risk.max_order_amount_krw)],
+        ["미국 1회 최대 주문", fmtUSD(risk.max_order_amount_usd)],
+        ["종목당 최대 비중", `${risk.max_position_weight_pct}%`],
+        ["시장별 최대 보유수", `${risk.max_open_positions_per_market}종목`],
+        ["일일 손실 차단선", `-${risk.max_daily_loss_pct}%`],
+        ["일일 최대 주문", `${risk.max_daily_orders}회`],
+        ["최소 AI 신뢰도", `${Math.round((risk.min_confidence || 0) * 100)}%`],
+        ["동일종목 쿨다운", `${risk.order_cooldown_minutes}분`],
+        ["미국 슬리피지", `${risk.us_market_slippage_pct ?? 0.5}%`],
+        ["장외 실행 허용", risk.allow_off_hours_execution ? "허용" : "정규장만"],
+      ];
+      document.getElementById("risk-grid").innerHTML = riskItems.map(([k, v]) =>
+        `<div class="risk-item"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`
+      ).join("");
+
+      renderEquityChart(state.equity);
+      renderPositions(pf?.positions || []);
+      renderRuns(state.runs);
+      renderOrders(state.orders);
+      renderWatchlist(state.watchlist);
+    }
+
+    function renderEquityChart(items) {
+      const wrap = document.getElementById("equity-chart");
+      if (!items.length) {
+        wrap.innerHTML = `<div class="empty">아직 자산 스냅샷 데이터가 없습니다.</div>`;
+        return;
+      }
+      const vals = items.map(i => Number(i.total_equity_krw || 0));
+      const minV = Math.min(...vals);
+      const maxV = Math.max(...vals);
+      const pad = Math.max((maxV - minV) * 0.15, maxV * 0.005 || 1);
+      const yMin = minV - pad;
+      const yMax = maxV + pad;
+      const w = 780, h = 210, pl = 14, pr = 14, pt = 18, pb = 26;
+      const xStep = items.length > 1 ? (w - pl - pr) / (items.length - 1) : 0;
+
+      const pts = vals.map((v, idx) => {
+        const x = items.length > 1 ? pl + idx * xStep : w / 2;
+        const y = pt + (1 - (v - yMin) / (yMax - yMin)) * (h - pt - pb);
+        return [x, y, v, items[idx].timestamp];
+      });
+      const lineD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+      const areaD = `${lineD} L${pts[pts.length - 1][0].toFixed(1)},${(h - pb).toFixed(1)} L${pts[0][0].toFixed(1)},${(h - pb).toFixed(1)} Z`;
+      const isUp = vals[vals.length - 1] >= vals[0];
+      const stroke = isUp ? "#22c55e" : "#ef4444";
+
+      document.getElementById("chart-meta").textContent =
+        `스냅샷 ${items.length}건 · 최저 ${fmtKRW(minV)} / 최고 ${fmtKRW(maxV)}`;
+
+      wrap.innerHTML = `
+        <svg viewBox="0 0 ${w} ${h}" width="100%" height="100%" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="eqGrad" x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0%" stop-color="${stroke}" stop-opacity="0.32" />
+              <stop offset="100%" stop-color="${stroke}" stop-opacity="0.01" />
+            </linearGradient>
+          </defs>
+          <line x1="${pl}" y1="${pt}" x2="${w - pr}" y2="${pt}" stroke="#263354" stroke-dasharray="4 4"/>
+          <line x1="${pl}" y1="${(h - pb + pt) / 2}" x2="${w - pr}" y2="${(h - pb + pt) / 2}" stroke="#263354" stroke-dasharray="4 4"/>
+          <line x1="${pl}" y1="${h - pb}" x2="${w - pr}" y2="${h - pb}" stroke="#263354"/>
+          ${items.length > 1 ? `<path d="${areaD}" fill="url(#eqGrad)"/>` : ""}
+          ${items.length > 1 ? `<path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="2.5"/>` : ""}
+          ${pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${items.length === 1 ? 5 : 3}" fill="${stroke}"><title>${fmtTime(p[3])}: ${fmtKRW(p[2])}</title></circle>`).join("")}
+        </svg>
+      `;
+    }
+
+    function renderPositions(positions) {
+      const body = document.getElementById("positions-body");
+      if (!positions.length) {
+        body.innerHTML = `<tr><td colspan="9" class="empty">현재 보유 중인 종목이 없습니다.</td></tr>`;
+        return;
+      }
+      body.innerHTML = positions.map(p => {
+        const cls = p.profit_loss >= 0 ? "pos" : "neg";
+        return `
+          <tr>
+            <td><span class="pill ${p.market === 'KR' ? 'blue' : 'purple'}">${esc(p.market)}</span></td>
+            <td><strong>${esc(p.symbol)}</strong> <span style="color:var(--muted)">${esc(p.name)}</span></td>
+            <td>${esc(p.exchange)}</td>
+            <td class="num">${Number(p.quantity).toLocaleString("ko-KR")}</td>
+            <td class="num">${fmtPrice(p.avg_price, p.currency)}</td>
+            <td class="num">${fmtPrice(p.current_price, p.currency)}</td>
+            <td class="num">${fmtPrice(p.eval_amount, p.currency)}</td>
+            <td class="num ${cls}">${p.profit_loss >= 0 ? '+' : ''}${fmtPrice(p.profit_loss, p.currency)}</td>
+            <td class="num ${cls}">${p.profit_loss_pct >= 0 ? '+' : ''}${Number(p.profit_loss_pct).toFixed(2)}%</td>
+          </tr>`;
+      }).join("");
+    }
+
+    function renderRuns(runs) {
+      const el = document.getElementById("runs-container");
+      if (!runs.length) {
+        el.innerHTML = `<div class="card empty">아직 기록된 AI 매매 판단이 없습니다. [MCP / 에이전트 연동] 탭에서 AI 에이전트를 연결해 매매 점검을 실행해 보세요.</div>`;
+        return;
+      }
+      el.innerHTML = runs.map(r => {
+        const statusCls = r.status === "COMPLETED" ? "green" : (r.status === "FAILED" ? "red" : "amber");
+        const decisionsHtml = (r.decisions || []).length
+          ? `<div class="decision-grid">${r.decisions.map(d => {
+              const cur = d.market === "US" ? "USD" : "KRW";
+              const confPct = Math.round((d.confidence || 0) * 100);
+              const riskCls = d.risk_approved ? "ok" : "reject";
+              const riskText = (d.risk_reasons || []).length ? d.risk_reasons.join(" / ") : (d.risk_approved ? "리스크 통과" : "리스크 차단");
+              return `
+                <div class="decision-card">
+                  <div class="decision-top">
+                    <div>
+                      <span class="pill ${d.market === 'KR' ? 'blue' : 'purple'}">${esc(d.market)}</span>
+                      <strong style="margin-left:6px">${esc(d.symbol)}</strong>
+                      <span style="color:var(--muted); font-size:12px">${esc(d.name)}</span>
+                    </div>
+                    <span class="action-badge action-${esc(d.action)}">${esc(d.action)} ${d.quantity > 0 ? d.quantity + '주' : ''}</span>
+                  </div>
+                  <div style="display:flex; justify-content:space-between; font-size:11.5px; color:var(--muted)">
+                    <span>신뢰도 ${confPct}% · ${esc(d.order_type)} ${d.limit_price ? fmtPrice(d.limit_price, cur) : ''}</span>
+                    <span>실행: <strong>${esc(d.execution_status)}</strong></span>
+                  </div>
+                  <div class="conf-bar"><div class="conf-fill" style="width:${confPct}%"></div></div>
+                  <div class="reasoning">${esc(d.reasoning)}</div>
+                  <div class="chips">${(d.key_factors || []).map(f => `<span class="chip">${esc(f)}</span>`).join("")}</div>
+                  ${(d.stop_loss_price || d.take_profit_price) ? `<div style="font-size:11.5px; color:var(--muted)">손절가: ${d.stop_loss_price ? fmtPrice(d.stop_loss_price, cur) : '-'} · 목표가: ${d.take_profit_price ? fmtPrice(d.take_profit_price, cur) : '-'}</div>` : ""}
+                  <div class="risk-note ${riskCls}">리스크 검증: ${esc(riskText)}</div>
+                </div>`;
+            }).join("")}</div>`
+          : `<div class="empty">이 사이클에 기록된 종목별 의사결정이 없습니다.</div>`;
+
+        const traces = r.tool_trace || [];
+        const traceHtml = traces.length ? `
+          <details class="trace">
+            <summary>AI 도구 호출 추적 보기 (${traces.length}건)</summary>
+            <div class="trace-list">
+              ${traces.map(t => `
+                <div class="trace-item">
+                  <div class="t-head">#${t.step} ${esc(t.tool_name)}(${esc(JSON.stringify(t.arguments))}) · ${t.duration_ms}ms</div>
+                  <div class="t-body">${esc(t.result_preview)}</div>
+                </div>`).join("")}
+            </div>
+          </details>` : "";
+
+        return `
+          <div class="run-card">
+            <div class="run-header">
+              <div>
+                <strong>Run #${r.id}</strong>
+                <span style="color:var(--muted); font-size:12px; margin-left:8px">${fmtTime(r.started_at)}</span>
+              </div>
+              <div class="badges">
+                <span class="pill ${statusCls}">${esc(r.status)}</span>
+                <span class="pill blue">${esc(r.model_name)}</span>
+                <span class="pill">${esc((r.markets || []).join(", "))}</span>
+                ${r.dry_run ? '<span class="pill amber">DRY-RUN</span>' : ''}
+              </div>
+            </div>
+            ${r.error_message ? `<div class="risk-note reject" style="margin-bottom:10px">오류: ${esc(r.error_message)}</div>` : ""}
+            ${r.market_summary ? `<div class="run-summary">${esc(r.market_summary)}</div>` : ""}
+            ${decisionsHtml}
+            ${traceHtml}
+          </div>`;
+      }).join("");
+    }
+
+    function renderOrders(orders) {
+      const body = document.getElementById("orders-body");
+      if (!orders.length) {
+        body.innerHTML = `<tr><td colspan="10" class="empty">아직 주문 내역이 없습니다.</td></tr>`;
+        return;
+      }
+      body.innerHTML = orders.map(o => {
+        const stCls = o.status === "SUBMITTED" ? "green" : (o.status === "DRY_RUN" ? "amber" : "red");
+        return `
+          <tr>
+            <td>${fmtTime(o.created_at)}</td>
+            <td><span class="pill ${o.market === 'KR' ? 'blue' : 'purple'}">${esc(o.market)}</span></td>
+            <td><strong>${esc(o.symbol)}</strong> <span style="color:var(--muted)">${esc(o.name)}</span></td>
+            <td><span class="action-badge action-${esc(o.side)}">${esc(o.side)}</span></td>
+            <td class="num">${o.quantity}</td>
+            <td class="num">${fmtPrice(o.price, o.currency)}</td>
+            <td class="num">${fmtPrice(o.amount, o.currency)}</td>
+            <td><span class="pill ${stCls}">${esc(o.status)}</span></td>
+            <td style="font-family:monospace; font-size:12px">${esc(o.kis_order_no || "-")}</td>
+            <td style="white-space:normal; max-width:340px; color:var(--muted)">${esc(o.message)}</td>
+          </tr>`;
+      }).join("");
+    }
+
+    function renderWatchlist(items) {
+      const body = document.getElementById("watchlist-body");
+      if (!items.length) {
+        body.innerHTML = `<tr><td colspan="6" class="empty">등록된 관심 종목이 없습니다.</td></tr>`;
+        return;
+      }
+      body.innerHTML = items.map(w => `
+        <tr>
+          <td><span class="pill ${w.market === 'KR' ? 'blue' : 'purple'}">${esc(w.market)}</span></td>
+          <td><strong>${esc(w.symbol)}</strong></td>
+          <td>${esc(w.exchange)}</td>
+          <td>${esc(w.name)}</td>
+          <td><span class="pill ${w.enabled ? 'green' : ''}">${w.enabled ? '활성' : '비활성'}</span></td>
+          <td>
+            <button onclick="toggleWl(${w.id}, ${!w.enabled})">${w.enabled ? '비활성화' : '활성화'}</button>
+            <button class="danger" onclick="deleteWl(${w.id})">삭제</button>
+          </td>
+        </tr>`).join("");
+    }
+
+    async function refreshPortfolio() {
+      try {
+        await api("/api/refresh-portfolio", { method: "POST" });
+        toast("계좌 잔고 스냅샷을 갱신했습니다.");
+        await loadAll();
+      } catch (e) { toast("잔고 갱신 실패: " + e.message, true); }
+    }
+
+    async function toggleKillSwitch() {
+      const cur = !!state.overview?.kill_switch?.active;
+      const reason = cur ? "" : "웹 대시보드에서 사용자가 긴급 매매 중지 활성화";
+      try {
+        await api("/api/kill-switch", { method: "POST", body: JSON.stringify({ active: !cur, reason }) });
+        toast(!cur ? "긴급 매매 중지(Kill Switch)가 활성화되었습니다." : "긴급 매매 중지가 해제되었습니다.");
+        await loadAll();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function addWatchlist(e) {
+      e.preventDefault();
+      const market = document.getElementById("wl-market").value;
+      const symbol = document.getElementById("wl-symbol").value.trim().toUpperCase();
+      const exchange = document.getElementById("wl-exchange").value;
+      const name = document.getElementById("wl-name").value.trim();
+      try {
+        await api("/api/watchlist", { method: "POST", body: JSON.stringify({ market, symbol, exchange, name }) });
+        document.getElementById("wl-symbol").value = "";
+        document.getElementById("wl-name").value = "";
+        toast(`${market}:${symbol} 종목을 관심 목록에 추가했습니다.`);
+        await loadAll();
+      } catch (err) { toast(err.message, true); }
+    }
+
+    async function toggleWl(id, enabled) {
+      try {
+        await api(`/api/watchlist/${id}`, { method: "PATCH", body: JSON.stringify({ enabled }) });
+        await loadAll();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function deleteWl(id) {
+      try {
+        await api(`/api/watchlist/${id}`, { method: "DELETE" });
+        toast("관심 종목을 삭제했습니다.");
+        await loadAll();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    function toggleRiskEditor(forceOpen) {
+      const form = document.getElementById("risk-edit-form");
+      const grid = document.getElementById("risk-grid");
+      const btn = document.getElementById("btn-edit-risk");
+      const open = forceOpen !== undefined ? forceOpen : (form.style.display === "none");
+      if (open) {
+        const r = state.overview?.risk || {};
+        document.getElementById("rf-krw").value = r.max_order_amount_krw ?? 500000;
+        document.getElementById("rf-usd").value = r.max_order_amount_usd ?? 400;
+        document.getElementById("rf-weight").value = r.max_position_weight_pct ?? 20;
+        document.getElementById("rf-pos").value = r.max_open_positions_per_market ?? 5;
+        document.getElementById("rf-loss").value = r.max_daily_loss_pct ?? 3;
+        document.getElementById("rf-orders").value = r.max_daily_orders ?? 10;
+        document.getElementById("rf-cd").value = r.order_cooldown_minutes ?? 30;
+        document.getElementById("rf-conf").value = r.min_confidence ?? 0.65;
+        document.getElementById("rf-slip").value = r.us_market_slippage_pct ?? 0.5;
+        document.getElementById("rf-off").value = String(!!r.allow_off_hours_execution);
+        form.style.display = "block";
+        grid.style.display = "none";
+        btn.textContent = "닫기";
+      } else {
+        form.style.display = "none";
+        grid.style.display = "grid";
+        btn.textContent = "한도 편집";
+      }
+    }
+
+    async function saveRiskConfig(e) {
+      e.preventDefault();
+      const payload = {
+        max_order_amount_krw: Number(document.getElementById("rf-krw").value),
+        max_order_amount_usd: Number(document.getElementById("rf-usd").value),
+        max_position_weight_pct: Number(document.getElementById("rf-weight").value),
+        max_open_positions_per_market: Number(document.getElementById("rf-pos").value),
+        max_daily_loss_pct: Number(document.getElementById("rf-loss").value),
+        max_daily_orders: Number(document.getElementById("rf-orders").value),
+        order_cooldown_minutes: Number(document.getElementById("rf-cd").value),
+        min_confidence: Number(document.getElementById("rf-conf").value),
+        us_market_slippage_pct: Number(document.getElementById("rf-slip").value),
+        allow_off_hours_execution: document.getElementById("rf-off").value === "true",
+      };
+      try {
+        await api("/api/risk-config", { method: "PUT", body: JSON.stringify(payload) });
+        toast("리스크 가드레일 설정을 DB에 저장했습니다. 즉시 적용됩니다.");
+        toggleRiskEditor(false);
+        await loadAll();
+      } catch (err) { toast("저장 실패: " + err.message, true); }
+    }
+
+    async function copyPre(id) {
+      const text = document.getElementById(id).textContent;
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("클립보드에 복사했습니다.");
+      } catch (_e) {
+        toast("자동 복사에 실패했습니다. 직접 드래그해 복사해 주세요.", true);
+      }
+    }
+
+    loadAll();
+    setInterval(loadAll, 30000);
+  </script>
+</body>
+</html>

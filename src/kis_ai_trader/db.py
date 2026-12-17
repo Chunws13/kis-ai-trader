@@ -1,0 +1,580 @@
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any, Protocol
+
+import httpx
+
+from kis_ai_trader.config import Settings
+from kis_ai_trader.models import (
+    Market,
+    OrderExecutionResult,
+    OrderSide,
+    OrderStatus,
+    PortfolioSummary,
+    RiskCheckResult,
+    RiskConfig,
+    ToolCallTrace,
+    TradeDecision,
+    WatchlistItem,
+    utc_now_iso,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class SupabaseDatabaseError(RuntimeError):
+    """Raised when a Supabase PostgREST operation fails."""
+
+
+class TradingRepository(Protocol):
+    """Repository interface implemented by SupabaseDatabase."""
+
+    backend_name: str
+
+    def check_connection(self) -> dict[str, Any]: ...
+    def get_state(self, key: str, default: str | None = None) -> str | None: ...
+    def set_state(self, key: str, value: str) -> None: ...
+    def is_kill_switch_active(self) -> bool: ...
+    def set_kill_switch(self, active: bool, reason: str = "") -> None: ...
+    def get_kill_switch_status(self) -> dict[str, Any]: ...
+    def get_risk_config(self) -> RiskConfig: ...
+    def update_risk_config(self, cfg: RiskConfig) -> RiskConfig: ...
+    def get_or_set_daily_baseline_equity(self, date_str: str, current_equity_krw: float) -> float: ...
+    def seed_watchlist_if_empty(self, items: list[dict[str, str]]) -> None: ...
+    def list_watchlist(self, market: Market | None = None, enabled_only: bool = False) -> list[WatchlistItem]: ...
+    def upsert_watchlist_item(self, market: Market, symbol: str, exchange: str, name: str = "", enabled: bool = True) -> WatchlistItem: ...
+    def toggle_watchlist_item(self, item_id: int, enabled: bool) -> bool: ...
+    def delete_watchlist_item(self, item_id: int) -> bool: ...
+    def create_agent_run(self, run_uid: str, markets: list[Market], mode: str, dry_run: bool, model_name: str) -> int: ...
+    def complete_agent_run(self, run_id: int, status: str, market_summary: str, tool_trace: list[ToolCallTrace], error_message: str | None = None) -> None: ...
+    def record_decision(self, run_id: int, decision: TradeDecision, risk_result: RiskCheckResult, execution_status: OrderStatus) -> int: ...
+    def record_order(self, run_id: int | None, decision_id: int | None, market: Market, symbol: str, exchange: str, name: str, side: OrderSide, quantity: int, order_type: str, price: float, currency: str, mode: str, dry_run: bool, result: OrderExecutionResult) -> int: ...
+    def record_portfolio_snapshot(self, summary: PortfolioSummary) -> int: ...
+    def count_orders_since(self, since_iso: str, statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN")) -> int: ...
+    def has_recent_order_for_symbol(self, market: Market, symbol: str, within_minutes: int, statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN")) -> bool: ...
+    def get_latest_snapshot(self) -> dict[str, Any] | None: ...
+    def get_equity_history(self, limit: int = 120) -> list[dict[str, Any]]: ...
+    def get_recent_runs(self, limit: int = 20) -> list[dict[str, Any]]: ...
+    def get_recent_orders(self, limit: int = 50) -> list[dict[str, Any]]: ...
+
+
+class SupabaseDatabase:
+    """Supabase PostgreSQL repository via PostgREST HTTPS API.
+
+    Supports both modern Supabase Secret keys (`sb_secret_...`) and legacy
+    `service_role` JWT keys without requiring native Postgres C drivers.
+    """
+
+    backend_name = "supabase"
+
+    def __init__(
+        self,
+        supabase_url: str,
+        api_key: str,
+        *,
+        http_client: httpx.Client | None = None,
+        timeout: float = 20.0,
+    ) -> None:
+        self.supabase_url = supabase_url.rstrip("/")
+        self.rest_url = f"{self.supabase_url}/rest/v1"
+        self.api_key = api_key.strip()
+        if not self.supabase_url or not self.api_key:
+            raise ValueError("SUPABASE_URL 및 SUPABASE_SECRET_KEY가 모두 필요합니다.")
+        self._http = http_client or httpx.Client(timeout=timeout)
+        self._owns_client = http_client is None
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._http.close()
+
+    def _headers(self, *, prefer: str | None = None) -> dict[str, str]:
+        headers = {
+            "apikey": self.api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if self.api_key.startswith("eyJ"):
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if prefer:
+            headers["Prefer"] = prefer
+        return headers
+
+    def _request(
+        self,
+        method: str,
+        table: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        prefer: str | None = None,
+    ) -> Any:
+        url = f"{self.rest_url}/{table}"
+        try:
+            resp = self._http.request(
+                method=method.upper(),
+                url=url,
+                headers=self._headers(prefer=prefer),
+                params=params,
+                json=json_body,
+            )
+        except httpx.HTTPError as exc:
+            raise SupabaseDatabaseError(f"Supabase 네트워크 오류 ({table}): {exc}") from exc
+
+        if resp.status_code >= 400:
+            raise SupabaseDatabaseError(
+                f"Supabase API 오류 ({resp.status_code} {method} {table}): {resp.text[:400]}"
+            )
+
+        if not resp.content:
+            return None
+        try:
+            return resp.json()
+        except ValueError:
+            return None
+
+    def check_connection(self) -> dict[str, Any]:
+        rows = self._request("GET", "watchlist", params={"select": "id", "limit": "1"})
+        return {
+            "ok": True,
+            "backend": "supabase",
+            "supabase_url": self.supabase_url,
+            "watchlist_reachable": isinstance(rows, list),
+        }
+
+    # --- Bot State & Risk Config ---
+    def get_state(self, key: str, default: str | None = None) -> str | None:
+        rows = self._request("GET", "bot_state", params={"select": "value", "key": f"eq.{key}", "limit": "1"})
+        if isinstance(rows, list) and rows:
+            return str(rows[0].get("value", default if default is not None else ""))
+        return default
+
+    def set_state(self, key: str, value: str) -> None:
+        self._request(
+            "POST",
+            "bot_state",
+            params={"on_conflict": "key"},
+            json_body={"key": key, "value": value, "updated_at": utc_now_iso()},
+            prefer="resolution=merge-duplicates,return=minimal",
+        )
+
+    def is_kill_switch_active(self) -> bool:
+        return (self.get_state("kill_switch", "false") or "false").lower() == "true"
+
+    def set_kill_switch(self, active: bool, reason: str = "") -> None:
+        self.set_state("kill_switch", "true" if active else "false")
+        self.set_state("kill_switch_reason", reason)
+
+    def get_kill_switch_status(self) -> dict[str, Any]:
+        return {
+            "active": self.is_kill_switch_active(),
+            "reason": self.get_state("kill_switch_reason", "") or "",
+        }
+
+    def get_risk_config(self) -> RiskConfig:
+        rows = self._request("GET", "risk_config", params={"select": "*", "id": "eq.1", "limit": "1"})
+        if isinstance(rows, list) and rows:
+            row = dict(rows[0])
+            row.pop("id", None)
+            return RiskConfig.model_validate(row)
+        return self.update_risk_config(RiskConfig())
+
+    def update_risk_config(self, cfg: RiskConfig) -> RiskConfig:
+        payload = cfg.model_dump(exclude={"updated_at"})
+        payload["id"] = 1
+        payload["updated_at"] = utc_now_iso()
+        rows = self._request(
+            "POST",
+            "risk_config",
+            params={"on_conflict": "id"},
+            json_body=payload,
+            prefer="resolution=merge-duplicates,return=representation",
+        )
+        if isinstance(rows, list) and rows:
+            row = dict(rows[0])
+            row.pop("id", None)
+            return RiskConfig.model_validate(row)
+        return cfg.model_copy(update={"updated_at": payload["updated_at"]})
+
+    def get_or_set_daily_baseline_equity(self, date_str: str, current_equity_krw: float) -> float:
+        key = f"daily_baseline_equity_krw:{date_str}"
+        existing = self.get_state(key)
+        if existing is not None:
+            try:
+                val = float(existing)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+        if current_equity_krw > 0:
+            self.set_state(key, f"{current_equity_krw:.2f}")
+        return current_equity_krw
+
+    # --- Watchlist ---
+    def seed_watchlist_if_empty(self, items: list[dict[str, str]]) -> None:
+        existing = self._request("GET", "watchlist", params={"select": "id", "limit": "1"})
+        if isinstance(existing, list) and len(existing) > 0:
+            return
+        now = utc_now_iso()
+        payload = [
+            {
+                "market": item["market"].upper(),
+                "symbol": item["symbol"].upper(),
+                "exchange": item["exchange"].upper(),
+                "name": item.get("name") or item["symbol"].upper(),
+                "enabled": True,
+                "created_at": now,
+            }
+            for item in items
+        ]
+        if payload:
+            self._request(
+                "POST",
+                "watchlist",
+                params={"on_conflict": "market,symbol"},
+                json_body=payload,
+                prefer="resolution=ignore-duplicates,return=minimal",
+            )
+
+    def list_watchlist(self, market: Market | None = None, enabled_only: bool = False) -> list[WatchlistItem]:
+        params: dict[str, str] = {
+            "select": "id,market,symbol,exchange,name,enabled",
+            "order": "market.asc,symbol.asc",
+        }
+        if market is not None:
+            params["market"] = f"eq.{market.value}"
+        if enabled_only:
+            params["enabled"] = "eq.true"
+        rows = self._request("GET", "watchlist", params=params) or []
+        return [
+            WatchlistItem(
+                id=int(row["id"]),
+                market=Market(row["market"]),
+                symbol=row["symbol"],
+                exchange=row["exchange"],
+                name=row["name"],
+                enabled=bool(row["enabled"]),
+            )
+            for row in rows
+        ]
+
+    def upsert_watchlist_item(
+        self,
+        market: Market,
+        symbol: str,
+        exchange: str,
+        name: str = "",
+        enabled: bool = True,
+    ) -> WatchlistItem:
+        symbol_clean = symbol.strip().upper()
+        exchange_clean = exchange.strip().upper() or ("KRX" if market == Market.KR else "NASD")
+        name_clean = name.strip() or symbol_clean
+        rows = self._request(
+            "POST",
+            "watchlist",
+            params={"on_conflict": "market,symbol"},
+            json_body={
+                "market": market.value,
+                "symbol": symbol_clean,
+                "exchange": exchange_clean,
+                "name": name_clean,
+                "enabled": bool(enabled),
+                "created_at": utc_now_iso(),
+            },
+            prefer="resolution=merge-duplicates,return=representation",
+        )
+        row = rows[0]
+        return WatchlistItem(
+            id=int(row["id"]),
+            market=Market(row["market"]),
+            symbol=row["symbol"],
+            exchange=row["exchange"],
+            name=row["name"],
+            enabled=bool(row["enabled"]),
+        )
+
+    def toggle_watchlist_item(self, item_id: int, enabled: bool) -> bool:
+        rows = self._request(
+            "PATCH",
+            "watchlist",
+            params={"id": f"eq.{item_id}"},
+            json_body={"enabled": bool(enabled)},
+            prefer="return=representation",
+        )
+        return isinstance(rows, list) and len(rows) > 0
+
+    def delete_watchlist_item(self, item_id: int) -> bool:
+        rows = self._request(
+            "DELETE",
+            "watchlist",
+            params={"id": f"eq.{item_id}"},
+            prefer="return=representation",
+        )
+        return isinstance(rows, list) and len(rows) > 0
+
+    # --- Runs, Decisions & Orders ---
+    def create_agent_run(
+        self,
+        run_uid: str,
+        markets: list[Market],
+        mode: str,
+        dry_run: bool,
+        model_name: str,
+    ) -> int:
+        rows = self._request(
+            "POST",
+            "agent_runs",
+            json_body={
+                "run_uid": run_uid,
+                "started_at": utc_now_iso(),
+                "markets": [m.value for m in markets],
+                "mode": mode,
+                "dry_run": bool(dry_run),
+                "model_name": model_name,
+                "status": "RUNNING",
+            },
+            prefer="return=representation",
+        )
+        return int(rows[0]["id"])
+
+    def complete_agent_run(
+        self,
+        run_id: int,
+        status: str,
+        market_summary: str,
+        tool_trace: list[ToolCallTrace],
+        error_message: str | None = None,
+    ) -> None:
+        self._request(
+            "PATCH",
+            "agent_runs",
+            params={"id": f"eq.{run_id}"},
+            json_body={
+                "finished_at": utc_now_iso(),
+                "status": status,
+                "market_summary": market_summary,
+                "tool_trace": [t.model_dump() for t in tool_trace],
+                "error_message": error_message,
+            },
+            prefer="return=minimal",
+        )
+
+    def record_decision(
+        self,
+        run_id: int,
+        decision: TradeDecision,
+        risk_result: RiskCheckResult,
+        execution_status: OrderStatus,
+    ) -> int:
+        rows = self._request(
+            "POST",
+            "ai_decisions",
+            json_body={
+                "run_id": run_id,
+                "created_at": utc_now_iso(),
+                "market": decision.market.value,
+                "symbol": decision.symbol.upper(),
+                "exchange": decision.exchange.upper(),
+                "name": decision.name or decision.symbol.upper(),
+                "action": decision.action.value,
+                "quantity": decision.quantity,
+                "order_type": decision.order_type.value,
+                "limit_price": decision.limit_price,
+                "confidence": decision.confidence,
+                "stop_loss_price": decision.stop_loss_price,
+                "take_profit_price": decision.take_profit_price,
+                "reasoning": decision.reasoning,
+                "key_factors": decision.key_factors,
+                "risk_approved": bool(risk_result.approved),
+                "risk_reasons": risk_result.reasons,
+                "execution_status": execution_status.value,
+            },
+            prefer="return=representation",
+        )
+        return int(rows[0]["id"])
+
+    def record_order(
+        self,
+        run_id: int | None,
+        decision_id: int | None,
+        market: Market,
+        symbol: str,
+        exchange: str,
+        name: str,
+        side: OrderSide,
+        quantity: int,
+        order_type: str,
+        price: float,
+        currency: str,
+        mode: str,
+        dry_run: bool,
+        result: OrderExecutionResult,
+    ) -> int:
+        amount = round(price * quantity, 2)
+        rows = self._request(
+            "POST",
+            "orders",
+            json_body={
+                "run_id": run_id,
+                "decision_id": decision_id,
+                "created_at": utc_now_iso(),
+                "market": market.value,
+                "symbol": symbol.upper(),
+                "exchange": exchange.upper(),
+                "name": name or symbol.upper(),
+                "side": side.value,
+                "quantity": quantity,
+                "order_type": order_type,
+                "price": price,
+                "amount": amount,
+                "currency": currency,
+                "status": result.status.value,
+                "mode": mode,
+                "dry_run": bool(dry_run),
+                "kis_order_no": result.kis_order_no,
+                "message": result.message,
+                "raw_response": result.raw_response,
+            },
+            prefer="return=representation",
+        )
+        return int(rows[0]["id"])
+
+    # --- Snapshots & Queries ---
+    def record_portfolio_snapshot(self, summary: PortfolioSummary) -> int:
+        positions_all = [p.model_dump() for p in [*summary.kr.positions, *summary.us.positions]]
+        rows = self._request(
+            "POST",
+            "portfolio_snapshots",
+            json_body={
+                "timestamp": summary.timestamp,
+                "mode": summary.mode,
+                "dry_run": bool(summary.dry_run),
+                "kr_cash": summary.kr.cash_available,
+                "kr_stock_eval": summary.kr.stock_eval_amount,
+                "kr_total": summary.kr.total_eval_amount,
+                "kr_pnl": summary.kr.unrealized_pnl,
+                "us_cash": summary.us.cash_available,
+                "us_stock_eval": summary.us.stock_eval_amount,
+                "us_total": summary.us.total_eval_amount,
+                "us_pnl": summary.us.unrealized_pnl,
+                "usd_krw_rate": summary.usd_krw_rate,
+                "total_equity_krw": summary.total_equity_krw,
+                "positions": positions_all,
+            },
+            prefer="return=representation",
+        )
+        return int(rows[0]["id"])
+
+    def count_orders_since(
+        self,
+        since_iso: str,
+        statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN"),
+    ) -> int:
+        rows = self._request(
+            "GET",
+            "orders",
+            params={
+                "select": "id",
+                "created_at": f"gte.{since_iso}",
+                "status": f"in.({','.join(statuses)})",
+            },
+        )
+        return len(rows) if isinstance(rows, list) else 0
+
+    def has_recent_order_for_symbol(
+        self,
+        market: Market,
+        symbol: str,
+        within_minutes: int,
+        statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN"),
+    ) -> bool:
+        if within_minutes <= 0:
+            return False
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=within_minutes)).isoformat()
+        rows = self._request(
+            "GET",
+            "orders",
+            params={
+                "select": "id",
+                "market": f"eq.{market.value}",
+                "symbol": f"eq.{symbol.upper()}",
+                "created_at": f"gte.{cutoff}",
+                "status": f"in.({','.join(statuses)})",
+                "limit": "1",
+            },
+        )
+        return isinstance(rows, list) and len(rows) > 0
+
+    def get_latest_snapshot(self) -> dict[str, Any] | None:
+        rows = self._request("GET", "portfolio_snapshots", params={"select": "*", "order": "id.desc", "limit": "1"})
+        if not isinstance(rows, list) or not rows:
+            return None
+        row = dict(rows[0])
+        row["dry_run"] = bool(row.get("dry_run", True))
+        row["positions"] = row.get("positions") or []
+        return row
+
+    def get_equity_history(self, limit: int = 120) -> list[dict[str, Any]]:
+        rows = self._request(
+            "GET",
+            "portfolio_snapshots",
+            params={
+                "select": (
+                    "id,timestamp,mode,dry_run,"
+                    "kr_cash,kr_stock_eval,kr_total,kr_pnl,"
+                    "us_cash,us_stock_eval,us_total,us_pnl,"
+                    "usd_krw_rate,total_equity_krw"
+                ),
+                "order": "id.desc",
+                "limit": str(limit),
+            },
+        ) or []
+        items = [dict(r) for r in reversed(rows)]
+        for item in items:
+            item["dry_run"] = bool(item.get("dry_run", True))
+        return items
+
+    def get_recent_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._request(
+            "GET",
+            "agent_runs",
+            params={"select": "*,ai_decisions(*)", "order": "id.desc", "limit": str(limit)},
+        ) or []
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            run_dict = dict(row)
+            run_dict["dry_run"] = bool(run_dict.get("dry_run", True))
+            run_dict["markets"] = run_dict.get("markets") or []
+            run_dict["tool_trace"] = run_dict.get("tool_trace") or []
+            raw_decisions = run_dict.pop("ai_decisions", None) or []
+            run_dict["decisions"] = [
+                {
+                    **dict(dr),
+                    "risk_approved": bool(dr.get("risk_approved", False)),
+                    "key_factors": dr.get("key_factors") or [],
+                    "risk_reasons": dr.get("risk_reasons") or [],
+                }
+                for dr in sorted(raw_decisions, key=lambda d: int(d.get("id", 0)))
+            ]
+            results.append(run_dict)
+        return results
+
+    def get_recent_orders(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self._request("GET", "orders", params={"select": "*", "order": "id.desc", "limit": str(limit)}) or []
+        return [{**dict(r), "dry_run": bool(r.get("dry_run", True))} for r in rows]
+
+
+def create_database(settings: Settings) -> SupabaseDatabase:
+    """Create the SupabaseDatabase repository."""
+    if not settings.has_supabase_credentials:
+        ref = settings.supabase_project_id or "<project-ref>"
+        raise ValueError(
+            "Supabase 연결을 위해 SUPABASE_URL과 SUPABASE_SECRET_KEY 환경변수가 필요합니다.\n"
+            f"Secret key 확인: https://supabase.com/dashboard/project/{ref}/settings/api-keys"
+        )
+    logger.info("Connecting to Supabase PostgreSQL (%s)", settings.supabase_url)
+    return SupabaseDatabase(
+        supabase_url=settings.supabase_url,
+        api_key=settings.supabase_secret_key,
+    )

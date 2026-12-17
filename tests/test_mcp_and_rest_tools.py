@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from kis_ai_trader.config import Settings
+from kis_ai_trader.dashboard.app import create_app
+from kis_ai_trader.mcp_server import create_mcp_server
+from kis_ai_trader.models import RiskConfig
+from tests.fakes import build_test_service
+
+
+def _settings(*, dry_run: bool = False) -> Settings:
+    return Settings(_env_file=None, dry_run=dry_run)
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_tools_and_risk_enforcement() -> None:
+    cfg = _settings(dry_run=False)
+    service = build_test_service(
+        cfg,
+        risk_config=RiskConfig(
+            max_order_amount_krw=500_000,
+            max_order_amount_usd=1_000.0,
+            allow_off_hours_execution=True,
+        ),
+    )
+    mcp = create_mcp_server(service)
+
+    tools = await mcp.list_tools()
+    tool_names = {t.name for t in tools}
+    expected = {
+        "get_portfolio_summary",
+        "get_market_status",
+        "get_watchlist",
+        "manage_watchlist",
+        "get_stock_quote",
+        "get_watchlist_quotes",
+        "get_stock_technical_analysis",
+        "get_stock_news",
+        "preview_order_risk",
+        "execute_trade",
+        "get_recent_trades_and_decisions",
+        "set_kill_switch",
+    }
+    assert expected.issubset(tool_names)
+
+    pf_res = await mcp.call_tool("get_portfolio_summary", {"refresh": True})
+    assert not pf_res.is_error
+    pf_data = pf_res.structured_content or json.loads(pf_res.content[0].text)
+    assert pf_data["portfolio"]["total_equity_krw"] > 0
+
+    tech_res = await mcp.call_tool(
+        "get_stock_technical_analysis",
+        {"market": "US", "symbol": "NVDA", "exchange": "NASD"},
+    )
+    assert not tech_res.is_error
+    tech_data = tech_res.structured_content or json.loads(tech_res.content[0].text)
+    assert tech_data["technical"]["rsi_14"] is not None
+
+    # Risk-rejected BUY (exceeds $1,000 limit)
+    rej_res = await mcp.call_tool(
+        "execute_trade",
+        {
+            "market": "US",
+            "symbol": "NVDA",
+            "action": "BUY",
+            "quantity": 50,
+            "confidence": 0.85,
+            "reasoning": "한도 초과 테스트 매수",
+            "agent_name": "gemini-web-mcp",
+        },
+    )
+    rej_data = rej_res.structured_content or json.loads(rej_res.content[0].text)
+    assert rej_data["ok"] is False
+    assert rej_data["status"] == "REJECTED"
+    assert any("1회 주문 금액" in r for r in rej_data["risk_check"]["reasons"])
+
+    # Valid BUY within risk limits -> SUBMITTED
+    ok_res = await mcp.call_tool(
+        "execute_trade",
+        {
+            "market": "US",
+            "symbol": "NVDA",
+            "action": "BUY",
+            "quantity": 2,
+            "confidence": 0.82,
+            "reasoning": "기술적 정배열 및 모멘텀 확인 후 분할 매수",
+            "key_factors": ["RSI 안정권", "정배열"],
+            "agent_name": "gemini-web-mcp",
+        },
+    )
+    ok_data = ok_res.structured_content or json.loads(ok_res.content[0].text)
+    assert ok_data["ok"] is True
+    assert ok_data["status"] == "SUBMITTED"
+    assert ok_data["order"]["kis_order_no"]
+
+    hist_res = await mcp.call_tool("get_recent_trades_and_decisions", {"limit": 10})
+    hist_data = hist_res.structured_content or json.loads(hist_res.content[0].text)
+    assert len(hist_data["runs"]) == 2
+    assert len(hist_data["orders"]) == 2
+
+
+def test_dashboard_rest_tools_and_streamable_http_mcp() -> None:
+    cfg = _settings(dry_run=True)
+    service = build_test_service(cfg, risk_config=RiskConfig(allow_off_hours_execution=True))
+    app = create_app(settings=cfg, service=service)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/").status_code == 200
+        assert "KIS AI Trader" in client.get("/").text
+        assert client.get("/docs").status_code == 200
+
+        ov = client.get("/api/overview").json()
+        assert ov["config"]["mode"] == "real"
+        assert ov["portfolio"]["total_equity_krw"] > 0
+
+        # Watchlist CRUD
+        r_add = client.post(
+            "/api/watchlist",
+            json={"market": "US", "symbol": "TSLA", "exchange": "NASD", "name": "Tesla"},
+        )
+        assert r_add.status_code == 200
+        item_id = r_add.json()["item"]["id"]
+        assert client.patch(f"/api/watchlist/{item_id}", json={"enabled": False}).status_code == 200
+        assert client.delete(f"/api/watchlist/{item_id}").status_code == 200
+
+        # REST Tool API
+        assert client.get("/api/tools/market-status").status_code == 200
+        assert client.get("/api/tools/quote?market=KR&symbol=005930").json()["quote"]["price"] > 0
+        assert client.get("/api/tools/technical?market=KR&symbol=005930").json()["technical"]["sma_20"] is not None
+
+        r_preview = client.post(
+            "/api/tools/preview-risk",
+            json={"market": "KR", "symbol": "005930", "action": "BUY", "quantity": 2, "confidence": 0.80},
+        )
+        assert r_preview.json()["risk_check"]["approved"] is True
+
+        r_exec = client.post(
+            "/api/tools/execute-trade",
+            json={
+                "market": "KR",
+                "symbol": "005930",
+                "action": "BUY",
+                "quantity": 2,
+                "confidence": 0.80,
+                "reasoning": "웹 에이전트 REST 도구 호출 테스트",
+                "key_factors": ["분할 매수"],
+                "agent_name": "gemini-web-rest",
+            },
+        )
+        assert r_exec.status_code == 200
+        assert r_exec.json()["status"] == "DRY_RUN"
+
+        r_hold = client.post(
+            "/api/tools/execute-trade",
+            json={
+                "market": "US",
+                "symbol": "MSFT",
+                "action": "HOLD",
+                "quantity": 0,
+                "confidence": 0.62,
+                "reasoning": "방향성 대기 관망",
+                "agent_name": "gemini-web-rest",
+            },
+        )
+        assert r_hold.status_code == 200
+        assert r_hold.json()["status"] == "SKIPPED"
+
+        assert len(client.get("/api/runs").json()["items"]) == 2
+        assert len(client.get("/api/orders").json()["items"]) == 1
+        assert len(client.get("/api/equity").json()["items"]) >= 2
+
+        # Kill switch & RiskConfig editor
+        assert client.post("/api/kill-switch", json={"active": True, "reason": "점검"}).json()["kill_switch"]["active"] is True
+        r_rc = client.put(
+            "/api/risk-config",
+            json={
+                "max_order_amount_krw": 800000,
+                "max_order_amount_usd": 600.0,
+                "max_position_weight_pct": 25.0,
+                "max_open_positions_per_market": 6,
+                "max_daily_loss_pct": 4.0,
+                "max_daily_orders": 12,
+                "order_cooldown_minutes": 15,
+                "min_confidence": 0.70,
+                "us_market_slippage_pct": 0.4,
+                "allow_off_hours_execution": False,
+            },
+        )
+        assert r_rc.status_code == 200
+        assert r_rc.json()["risk_config"]["max_order_amount_krw"] == 800000
+        assert client.get("/api/risk-config").json()["risk_config"]["max_order_amount_usd"] == 600.0
+
+        # Streamable HTTP MCP (/mcp)
+        mcp_headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+        r_init = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-client", "version": "0.1.0"},
+                },
+            },
+        )
+        assert r_init.status_code == 200
+        assert r_init.json()["result"]["serverInfo"]["name"] == "kis-ai-trader"
+
+        r_list = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert r_list.status_code == 200
+        listed = {t["name"] for t in r_list.json()["result"]["tools"]}
+        assert "execute_trade" in listed and "get_portfolio_summary" in listed
