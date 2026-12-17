@@ -10,6 +10,8 @@ from kis_ai_trader.db import aggregate_daily_equity
 from kis_ai_trader.kis.utils import normalize_exchange_for_order, round_price_to_tick
 from kis_ai_trader.market.news import NewsFetcher
 from kis_ai_trader.models import (
+    CashFlowItem,
+    CashFlowType,
     Market,
     MarketAccount,
     OHLCVBar,
@@ -45,7 +47,8 @@ class FakeDatabase:
         self._decisions: list[dict[str, Any]] = []
         self._orders: list[dict[str, Any]] = []
         self._snapshots: list[dict[str, Any]] = []
-        self._seq = {"watchlist": 0, "runs": 0, "decisions": 0, "orders": 0, "snapshots": 0}
+        self._cash_flows: list[CashFlowItem] = []
+        self._seq = {"watchlist": 0, "runs": 0, "decisions": 0, "orders": 0, "snapshots": 0, "cash_flows": 0}
 
     def _next_id(self, name: str) -> int:
         self._seq[name] += 1
@@ -91,6 +94,55 @@ class FakeDatabase:
         if current_equity_krw > 0:
             self.set_state(key, f"{current_equity_krw:.2f}")
         return current_equity_krw
+
+    def adjust_daily_baseline_equity(self, date_str: str, delta_krw: float) -> float | None:
+        key = f"daily_baseline_equity_krw:{date_str}"
+        existing = self.get_state(key)
+        if existing is None:
+            return None
+        updated = max(0.0, round(float(existing) + float(delta_krw), 2))
+        self.set_state(key, f"{updated:.2f}")
+        return updated
+
+    def list_cash_flows(self, limit: int = 200) -> list[CashFlowItem]:
+        with self._lock:
+            ordered = sorted(self._cash_flows, key=lambda i: (i.flow_date, i.id or 0), reverse=True)
+            return [i.model_copy() for i in ordered[:limit]]
+
+    def add_cash_flow(
+        self,
+        *,
+        flow_date: str,
+        flow_type: CashFlowType,
+        currency: str,
+        amount: float,
+        fx_rate: float,
+        amount_krw: float,
+        apply_to_daily_baseline: bool = True,
+        note: str = "",
+    ) -> CashFlowItem:
+        with self._lock:
+            item = CashFlowItem(
+                id=self._next_id("cash_flows"),
+                flow_date=flow_date,
+                flow_type=flow_type,
+                currency=currency.upper(),
+                amount=round(float(amount), 2),
+                fx_rate=round(float(fx_rate), 4),
+                amount_krw=round(float(amount_krw), 0),
+                apply_to_daily_baseline=bool(apply_to_daily_baseline),
+                note=note.strip(),
+                created_at=utc_now_iso(),
+            )
+            self._cash_flows.append(item)
+            return item.model_copy()
+
+    def delete_cash_flow(self, flow_id: int) -> CashFlowItem | None:
+        with self._lock:
+            for idx, item in enumerate(self._cash_flows):
+                if item.id == flow_id:
+                    return self._cash_flows.pop(idx)
+            return None
 
     def seed_watchlist_if_empty(self, items: list[dict[str, str]]) -> None:
         with self._lock:

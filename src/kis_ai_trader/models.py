@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 
 def utc_now_iso() -> str:
@@ -38,6 +38,29 @@ class OrderStatus(str, Enum):
     REJECTED = "REJECTED"
     FAILED = "FAILED"
     SKIPPED = "SKIPPED"
+
+
+class CashFlowType(str, Enum):
+    DEPOSIT = "DEPOSIT"
+    WITHDRAWAL = "WITHDRAWAL"
+
+
+class CashFlowItem(BaseModel):
+    id: int | None = None
+    flow_date: str
+    flow_type: CashFlowType
+    currency: str = "KRW"
+    amount: float = Field(gt=0)
+    fx_rate: float = Field(default=1.0, gt=0)
+    amount_krw: float = Field(gt=0)
+    apply_to_daily_baseline: bool = True
+    note: str = ""
+    created_at: str = ""
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def signed_amount_krw(self) -> float:
+        return round(self.amount_krw if self.flow_type == CashFlowType.DEPOSIT else -self.amount_krw, 2)
 
 
 class WatchlistItem(BaseModel):

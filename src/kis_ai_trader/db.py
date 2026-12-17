@@ -8,6 +8,8 @@ import httpx
 
 from kis_ai_trader.config import Settings
 from kis_ai_trader.models import (
+    CashFlowItem,
+    CashFlowType,
     Market,
     OrderExecutionResult,
     OrderSide,
@@ -59,6 +61,35 @@ def aggregate_daily_equity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [by_date[k] for k in sorted(by_date.keys())]
 
 
+def summarize_cash_flows(
+    items: list[CashFlowItem],
+    *,
+    current_equity_krw: float | None,
+    today_kst: str,
+) -> dict[str, Any]:
+    total_dep = round(sum(i.amount_krw for i in items if i.flow_type == CashFlowType.DEPOSIT), 0)
+    total_wd = round(sum(i.amount_krw for i in items if i.flow_type == CashFlowType.WITHDRAWAL), 0)
+    net_invested = round(total_dep - total_wd, 0)
+    today_net = round(sum(i.signed_amount_krw for i in items if i.flow_date == today_kst), 0)
+
+    net_profit: float | None = None
+    net_return_pct: float | None = None
+    if items and current_equity_krw is not None:
+        net_profit = round(float(current_equity_krw) - net_invested, 0)
+        if net_invested > 0:
+            net_return_pct = round((net_profit / net_invested) * 100.0, 2)
+
+    return {
+        "count": len(items),
+        "total_deposited_krw": total_dep,
+        "total_withdrawn_krw": total_wd,
+        "net_invested_krw": net_invested,
+        "today_net_flow_krw": today_net,
+        "net_profit_krw": net_profit,
+        "net_return_pct": net_return_pct,
+    }
+
+
 class SupabaseDatabaseError(RuntimeError):
     """Raised when a Supabase PostgREST operation fails."""
 
@@ -77,6 +108,21 @@ class TradingRepository(Protocol):
     def get_risk_config(self) -> RiskConfig: ...
     def update_risk_config(self, cfg: RiskConfig) -> RiskConfig: ...
     def get_or_set_daily_baseline_equity(self, date_str: str, current_equity_krw: float) -> float: ...
+    def adjust_daily_baseline_equity(self, date_str: str, delta_krw: float) -> float | None: ...
+    def list_cash_flows(self, limit: int = 200) -> list[CashFlowItem]: ...
+    def add_cash_flow(
+        self,
+        *,
+        flow_date: str,
+        flow_type: CashFlowType,
+        currency: str,
+        amount: float,
+        fx_rate: float,
+        amount_krw: float,
+        apply_to_daily_baseline: bool = True,
+        note: str = "",
+    ) -> CashFlowItem: ...
+    def delete_cash_flow(self, flow_id: int) -> CashFlowItem | None: ...
     def seed_watchlist_if_empty(self, items: list[dict[str, str]]) -> None: ...
     def list_watchlist(self, market: Market | None = None, enabled_only: bool = False) -> list[WatchlistItem]: ...
     def upsert_watchlist_item(self, market: Market, symbol: str, exchange: str, name: str = "", enabled: bool = True) -> WatchlistItem: ...
@@ -246,6 +292,111 @@ class SupabaseDatabase:
         if current_equity_krw > 0:
             self.set_state(key, f"{current_equity_krw:.2f}")
         return current_equity_krw
+
+    def adjust_daily_baseline_equity(self, date_str: str, delta_krw: float) -> float | None:
+        key = f"daily_baseline_equity_krw:{date_str}"
+        existing = self.get_state(key)
+        if existing is None:
+            return None
+        try:
+            cur = float(existing)
+        except ValueError:
+            return None
+        updated = max(0.0, round(cur + float(delta_krw), 2))
+        self.set_state(key, f"{updated:.2f}")
+        return updated
+
+    # --- Cash Flows (Deposits / Withdrawals) ---
+    def list_cash_flows(self, limit: int = 200) -> list[CashFlowItem]:
+        rows = self._request(
+            "GET",
+            "cash_flows",
+            params={
+                "select": "id,flow_date,flow_type,currency,amount,fx_rate,amount_krw,apply_to_daily_baseline,note,created_at",
+                "order": "flow_date.desc,id.desc",
+                "limit": str(limit),
+            },
+        ) or []
+        return [
+            CashFlowItem(
+                id=int(r["id"]),
+                flow_date=str(r["flow_date"])[:10],
+                flow_type=CashFlowType(str(r["flow_type"]).upper()),
+                currency=str(r.get("currency", "KRW")).upper(),
+                amount=float(r["amount"]),
+                fx_rate=float(r.get("fx_rate", 1.0)),
+                amount_krw=float(r["amount_krw"]),
+                apply_to_daily_baseline=bool(r.get("apply_to_daily_baseline", True)),
+                note=str(r.get("note") or ""),
+                created_at=str(r.get("created_at") or ""),
+            )
+            for r in rows
+        ]
+
+    def add_cash_flow(
+        self,
+        *,
+        flow_date: str,
+        flow_type: CashFlowType,
+        currency: str,
+        amount: float,
+        fx_rate: float,
+        amount_krw: float,
+        apply_to_daily_baseline: bool = True,
+        note: str = "",
+    ) -> CashFlowItem:
+        rows = self._request(
+            "POST",
+            "cash_flows",
+            json_body={
+                "flow_date": flow_date,
+                "flow_type": flow_type.value,
+                "currency": currency.upper(),
+                "amount": round(float(amount), 2),
+                "fx_rate": round(float(fx_rate), 4),
+                "amount_krw": round(float(amount_krw), 0),
+                "apply_to_daily_baseline": bool(apply_to_daily_baseline),
+                "note": note.strip(),
+                "created_at": utc_now_iso(),
+            },
+            prefer="return=representation",
+        )
+        r = rows[0]
+        return CashFlowItem(
+            id=int(r["id"]),
+            flow_date=str(r["flow_date"])[:10],
+            flow_type=CashFlowType(str(r["flow_type"]).upper()),
+            currency=str(r.get("currency", "KRW")).upper(),
+            amount=float(r["amount"]),
+            fx_rate=float(r.get("fx_rate", 1.0)),
+            amount_krw=float(r["amount_krw"]),
+            apply_to_daily_baseline=bool(r.get("apply_to_daily_baseline", True)),
+            note=str(r.get("note") or ""),
+            created_at=str(r.get("created_at") or ""),
+        )
+
+    def delete_cash_flow(self, flow_id: int) -> CashFlowItem | None:
+        rows = self._request(
+            "DELETE",
+            "cash_flows",
+            params={"id": f"eq.{flow_id}"},
+            prefer="return=representation",
+        )
+        if not isinstance(rows, list) or not rows:
+            return None
+        r = rows[0]
+        return CashFlowItem(
+            id=int(r["id"]),
+            flow_date=str(r["flow_date"])[:10],
+            flow_type=CashFlowType(str(r["flow_type"]).upper()),
+            currency=str(r.get("currency", "KRW")).upper(),
+            amount=float(r["amount"]),
+            fx_rate=float(r.get("fx_rate", 1.0)),
+            amount_krw=float(r["amount_krw"]),
+            apply_to_daily_baseline=bool(r.get("apply_to_daily_baseline", True)),
+            note=str(r.get("note") or ""),
+            created_at=str(r.get("created_at") or ""),
+        )
 
     # --- Watchlist ---
     def seed_watchlist_if_empty(self, items: list[dict[str, str]]) -> None:

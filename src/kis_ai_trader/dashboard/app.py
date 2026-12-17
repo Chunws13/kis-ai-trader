@@ -4,7 +4,7 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
@@ -13,11 +13,12 @@ from fastapi.responses import HTMLResponse
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
-from kis_ai_trader.config import Settings, load_settings
+from kis_ai_trader.config import DEFAULT_USD_KRW_RATE, Settings, load_settings
+from kis_ai_trader.db import summarize_cash_flows
 from kis_ai_trader.market.hours import KST, get_all_market_statuses
 from kis_ai_trader.mcp_oauth import OAuthBasicToPostMiddleware
 from kis_ai_trader.mcp_server import create_mcp_server
-from kis_ai_trader.models import Market, RiskConfig
+from kis_ai_trader.models import CashFlowItem, CashFlowType, Market, RiskConfig
 from kis_ai_trader.tools_service import TradingToolService, build_tool_service
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,74 @@ class WatchlistToggleRequest(BaseModel):
 class KillSwitchRequest(BaseModel):
     active: bool
     reason: str = ""
+
+
+class CashFlowCreateRequest(BaseModel):
+    flow_date: str = Field(default="")
+    flow_type: CashFlowType
+    currency: Literal["KRW", "USD"] = "KRW"
+    amount: float = Field(gt=0)
+    fx_rate: float | None = Field(default=None, gt=0)
+    apply_to_daily_baseline: bool = True
+    note: str = Field(default="", max_length=200)
+
+
+def _detect_unrecorded_cash_flow(
+    snapshots: list[dict[str, Any]],
+    recent_orders: list[dict[str, Any]],
+    cash_flows: list[CashFlowItem],
+) -> dict[str, Any] | None:
+    """Detect probable external deposit/withdrawal between the latest two snapshots."""
+    if len(snapshots) < 2:
+        return None
+    prev, curr = snapshots[-2], snapshots[-1]
+    prev_ts = str(prev.get("timestamp") or "")
+    curr_ts = str(curr.get("timestamp") or "")
+    if not prev_ts or not curr_ts or prev_ts >= curr_ts:
+        return None
+
+    fx = float(curr.get("usd_krw_rate") or DEFAULT_USD_KRW_RATE)
+    cash_delta_krw = round(
+        (float(curr.get("kr_cash") or 0.0) - float(prev.get("kr_cash") or 0.0))
+        + (float(curr.get("us_cash") or 0.0) - float(prev.get("us_cash") or 0.0)) * fx,
+        0,
+    )
+    equity_delta_krw = round(
+        float(curr.get("total_equity_krw") or 0.0) - float(prev.get("total_equity_krw") or 0.0),
+        0,
+    )
+
+    # Require both cash and total equity to move >= 10,000 KRW in the same direction
+    # (filters out stock price moves, FX conversions, and manual MTS stock trades).
+    if abs(cash_delta_krw) < 10_000 or abs(equity_delta_krw) < 10_000:
+        return None
+    if cash_delta_krw * equity_delta_krw <= 0:
+        return None
+
+    # Ignore if a real order was executed in this window
+    for o in recent_orders:
+        if o.get("status") == "SUBMITTED":
+            ots = str(o.get("created_at") or "")
+            if prev_ts <= ots <= curr_ts:
+                return None
+
+    # Subtract new deposits/withdrawals already recorded after prev_ts
+    recorded_delta_krw = sum(
+        cf.signed_amount_krw
+        for cf in cash_flows
+        if cf.apply_to_daily_baseline and cf.created_at and cf.created_at >= prev_ts
+    )
+    remaining_delta_krw = round(cash_delta_krw - recorded_delta_krw, 0)
+    if abs(remaining_delta_krw) < 10_000:
+        return None
+
+    return {
+        "flow_type": CashFlowType.DEPOSIT.value if remaining_delta_krw > 0 else CashFlowType.WITHDRAWAL.value,
+        "estimated_amount_krw": abs(remaining_delta_krw),
+        "signed_delta_krw": remaining_delta_krw,
+        "from_timestamp": prev_ts,
+        "to_timestamp": curr_ts,
+    }
 
 
 class ToolPreviewRiskRequest(BaseModel):
@@ -182,6 +251,16 @@ def create_app(
                 **risk_cfg.model_dump(),
             }
 
+        today_str = datetime.now(timezone.utc).astimezone(KST).strftime("%Y-%m-%d")
+        cash_flows = db.list_cash_flows(limit=500)
+        cur_eq = float(latest["total_equity_krw"]) if latest is not None else None
+        cf_summary = summarize_cash_flows(cash_flows, current_equity_krw=cur_eq, today_kst=today_str)
+        cf_hint = _detect_unrecorded_cash_flow(
+            db.get_equity_history(limit=2),
+            db.get_recent_orders(limit=20),
+            cash_flows,
+        )
+
         return {
             "config": {
                 "mode": "real",
@@ -203,6 +282,8 @@ def create_app(
             "kill_switch": db.get_kill_switch_status(),
             "risk": risk_snap,
             "portfolio": latest,
+            "cash_flow_summary": cf_summary,
+            "cash_flow_hint": cf_hint,
         }
 
     @app.get("/api/risk-config", tags=["Dashboard"])
@@ -264,6 +345,76 @@ def create_app(
         if not tool_service.db.delete_watchlist_item(item_id):
             raise HTTPException(status_code=404, detail="관심 종목을 찾을 수 없습니다.")
         return {"ok": True}
+
+    @app.get("/api/cash-flows", tags=["Dashboard"])
+    def get_cash_flows(limit: int = 200) -> dict[str, Any]:
+        db = tool_service.db
+        today_str = datetime.now(timezone.utc).astimezone(KST).strftime("%Y-%m-%d")
+        items = db.list_cash_flows(limit=min(max(limit, 1), 1000))
+        latest = db.get_latest_snapshot()
+        cur_eq = float(latest["total_equity_krw"]) if latest is not None else None
+        return {
+            "items": [i.model_dump() for i in items],
+            "summary": summarize_cash_flows(items, current_equity_krw=cur_eq, today_kst=today_str),
+        }
+
+    @app.post("/api/cash-flows", tags=["Dashboard"])
+    def create_cash_flow(payload: CashFlowCreateRequest) -> dict[str, Any]:
+        db = tool_service.db
+        today_str = datetime.now(timezone.utc).astimezone(KST).strftime("%Y-%m-%d")
+        flow_date = payload.flow_date.strip() or today_str
+        try:
+            datetime.strptime(flow_date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="날짜 형식은 YYYY-MM-DD 여야 합니다.") from exc
+
+        if payload.currency == "KRW":
+            fx_rate = 1.0
+            amount_krw = round(payload.amount, 0)
+        else:
+            latest = db.get_latest_snapshot()
+            default_fx = float(latest["usd_krw_rate"]) if latest and latest.get("usd_krw_rate") else DEFAULT_USD_KRW_RATE
+            fx_rate = float(payload.fx_rate or default_fx)
+            amount_krw = round(payload.amount * fx_rate, 0)
+
+        item = db.add_cash_flow(
+            flow_date=flow_date,
+            flow_type=payload.flow_type,
+            currency=payload.currency,
+            amount=payload.amount,
+            fx_rate=fx_rate,
+            amount_krw=amount_krw,
+            apply_to_daily_baseline=payload.apply_to_daily_baseline,
+            note=payload.note,
+        )
+
+        adjusted_baseline: float | None = None
+        if item.apply_to_daily_baseline and item.flow_date == today_str:
+            adjusted_baseline = db.adjust_daily_baseline_equity(today_str, item.signed_amount_krw)
+
+        return {
+            "ok": True,
+            "item": item.model_dump(),
+            "adjusted_daily_baseline": adjusted_baseline,
+        }
+
+    @app.delete("/api/cash-flows/{flow_id}", tags=["Dashboard"])
+    def remove_cash_flow(flow_id: int) -> dict[str, Any]:
+        db = tool_service.db
+        deleted = db.delete_cash_flow(flow_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="입출금 기록을 찾을 수 없습니다.")
+
+        today_str = datetime.now(timezone.utc).astimezone(KST).strftime("%Y-%m-%d")
+        adjusted_baseline: float | None = None
+        if deleted.apply_to_daily_baseline and deleted.flow_date == today_str:
+            adjusted_baseline = db.adjust_daily_baseline_equity(today_str, -deleted.signed_amount_krw)
+
+        return {
+            "ok": True,
+            "deleted": deleted.model_dump(),
+            "adjusted_daily_baseline": adjusted_baseline,
+        }
 
     @app.post("/api/refresh-portfolio", tags=["Dashboard"])
     async def refresh_portfolio() -> dict[str, Any]:

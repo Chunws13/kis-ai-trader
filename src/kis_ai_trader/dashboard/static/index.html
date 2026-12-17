@@ -283,10 +283,61 @@
       color: #fde68a; border-radius: 10px; padding: 10px 14px; font-size: 12.5px;
       line-height: 1.5; margin-bottom: 14px; display: none;
     }
+    .banner-info {
+      background: rgba(79,140,255,.12); border: 1px solid rgba(79,140,255,.45);
+      color: #bfdbfe; border-radius: 10px; padding: 10px 14px; font-size: 12.5px;
+      line-height: 1.5; margin-bottom: 14px; display: none;
+      align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .banner-info-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+    /* Chart Legend & Cash Flows */
+    .chart-legend {
+      display: none; align-items: center; gap: 14px; flex-wrap: wrap;
+      font-size: 11.5px; color: var(--muted); margin-bottom: 6px;
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .legend-swatch { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+    .legend-swatch.dashed {
+      background: repeating-linear-gradient(90deg, #4f8cff 0 5px, transparent 5px 8px);
+      height: 2px;
+    }
+    .cf-summary-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px; margin-bottom: 14px;
+    }
+    .cf-form {
+      display: grid;
+      grid-template-columns: 145px 120px 100px 1fr 1.2fr auto;
+      gap: 8px;
+      margin-bottom: 14px;
+      background: var(--surface-2);
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      align-items: center;
+    }
+    .cf-form input, .cf-form select {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 7px 10px; font-size: 13px; width: 100%; min-width: 0;
+    }
+    .cf-form input:focus, .cf-form select:focus { outline: none; border-color: var(--primary); }
+    .cf-check-row {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 8px;
+      font-size: 12px; color: var(--muted); padding-top: 4px;
+    }
+    .cf-check-label {
+      display: inline-flex; align-items: center; gap: 7px; cursor: pointer; color: var(--text);
+    }
+    .cf-check-label input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--primary); }
 
     /* Tablet Breakpoints */
     @media (max-width: 1024px) {
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .cf-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .cf-form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
     @media (max-width: 980px) {
       .mid-grid { grid-template-columns: 1fr; }
@@ -464,6 +515,27 @@
         font-size: 14px;
       }
 
+      .cf-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .cf-form {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        padding: 10px;
+      }
+      .cf-form input, .cf-form select {
+        min-height: 42px;
+        font-size: 16px;
+        padding: 8px 10px;
+      }
+      .cf-form #cf-note { grid-column: 1 / -1; }
+      .cf-form button[type="submit"] {
+        grid-column: 1 / -1;
+        min-height: 42px;
+        font-size: 14px;
+      }
+      .banner-info { font-size: 12px; padding: 10px 12px; }
+      .banner-info-actions { width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      .banner-info-actions button { min-height: 36px; }
+
       .code-block { font-size: 11.5px; padding: 10px; }
       .banner-warn { font-size: 12px; padding: 10px 12px; }
 
@@ -498,12 +570,20 @@
     </header>
 
     <div class="banner-warn" id="setup-banner"></div>
+    <div class="banner-info" id="cf-hint-banner">
+      <span id="cf-hint-text"></span>
+      <div class="banner-info-actions">
+        <button class="primary btn-sm" type="button" onclick="applyCashFlowHint()">입출금 바로 기록</button>
+        <button class="btn-sm" type="button" onclick="dismissCashFlowHint()">닫기</button>
+      </div>
+    </div>
 
     <section class="kpi-grid">
       <div class="card kpi-card-total">
         <div class="kpi-label">총 추정 자산 (원화 환산)</div>
         <div class="kpi-value" id="kpi-total-krw">-</div>
         <div class="kpi-sub" id="kpi-fx-rate">환율 기준: -</div>
+        <div class="kpi-sub" id="kpi-principal-return" style="margin-top:3px;">원금 미등록</div>
       </div>
       <div class="card kpi-card-market">
         <div class="kpi-label">국내 주식 (KRX)</div>
@@ -533,6 +613,10 @@
             </div>
           </div>
           <span class="section-meta" id="chart-meta">일별 마감 기준</span>
+        </div>
+        <div class="chart-legend" id="chart-legend">
+          <span class="legend-item"><span class="legend-swatch" id="legend-eq-color" style="background:#22c55e;"></span>총 추정 자산</span>
+          <span class="legend-item"><span class="legend-swatch dashed"></span>투자 원금 (순입금액)</span>
         </div>
         <div class="chart-wrap" id="equity-chart"></div>
       </div>
@@ -568,6 +652,7 @@
       <button class="tab-btn" onclick="switchTab('decisions', this)">AI 판단 근거 &amp; 도구 추적</button>
       <button class="tab-btn" onclick="switchTab('orders', this)">주문 / 체결 내역</button>
       <button class="tab-btn" onclick="switchTab('watchlist', this)">관심 종목 관리</button>
+      <button class="tab-btn" id="tab-btn-cashflows" onclick="switchTab('cashflows', this)">입출금 관리</button>
       <button class="tab-btn" onclick="switchTab('connect', this)">MCP / 에이전트 연동</button>
     </nav>
 
@@ -657,6 +742,51 @@
       </div>
     </section>
 
+    <section id="tab-cashflows" class="tab-panel card">
+      <div class="section-title">
+        <span>입출금 및 투자 원금 관리</span>
+        <button class="btn-sm" type="button" id="btn-seed-principal" onclick="prefillCurrentBalanceAsPrincipal()" style="display:none;">현재 잔고를 초기 원금으로 채우기</button>
+      </div>
+      <div class="cf-summary-grid" id="cf-summary-grid"></div>
+      <form class="cf-form" onsubmit="addCashFlow(event)">
+        <input id="cf-date" type="date" aria-label="입출금 날짜" required />
+        <select id="cf-type" aria-label="구분">
+          <option value="DEPOSIT">입금 (+)</option>
+          <option value="WITHDRAWAL">출금 (-)</option>
+        </select>
+        <select id="cf-currency" aria-label="통화">
+          <option value="KRW">KRW (원)</option>
+          <option value="USD">USD ($)</option>
+        </select>
+        <input id="cf-amount" type="number" inputmode="decimal" step="any" min="0.01" placeholder="금액 (예: 1000000)" required />
+        <input id="cf-note" placeholder="메모 (예: 초기 원금 / 추가 입금)" autocomplete="off" />
+        <button class="primary" type="submit">기록 저장</button>
+        <div class="cf-check-row">
+          <label class="cf-check-label">
+            <input id="cf-adjust-baseline" type="checkbox" checked />
+            <span>오늘 일일 리스크 기준 자산에도 자동 반영</span>
+          </label>
+          <span>계좌 내부 환전은 입력하지 마세요. 이미 있던 기존 잔고를 초기 원금으로 등록할 때만 체크 해제하세요.</span>
+        </div>
+      </form>
+      <div class="table-wrap">
+        <table class="mobile-cards">
+          <thead>
+            <tr>
+              <th>일자</th>
+              <th>구분</th>
+              <th class="num">입력 금액</th>
+              <th class="num">원화 환산</th>
+              <th>기준자산 보정</th>
+              <th>메모</th>
+              <th>작업</th>
+            </tr>
+          </thead>
+          <tbody id="cashflows-body"></tbody>
+        </table>
+      </div>
+    </section>
+
     <section id="tab-connect" class="tab-panel card">
       <div class="section-title">
         <span>MCP 서버 &amp; REST Tool API 연동 가이드</span>
@@ -717,8 +847,19 @@
   <div id="toast"></div>
 
   <script>
-    let state = { overview: null, equityDaily: [], equitySnapshots: [], runs: [], orders: [], watchlist: [] };
+    let state = { overview: null, equityDaily: [], equitySnapshots: [], runs: [], orders: [], watchlist: [], cashFlows: [], cashFlowSummary: null };
     let chartMode = "daily";
+    let dismissedHintTs = null;
+
+    function getTodayKstDate() {
+      return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+    }
+    function getKstDateFromItem(item) {
+      if (item?.date && /^\d{4}-\d{2}-\d{2}$/.test(String(item.date))) return String(item.date);
+      const d = new Date(item?.timestamp || "");
+      if (isNaN(d.getTime())) return "";
+      return new Date(d.getTime() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+    }
 
     function fmtKRW(v) {
       if (v === null || v === undefined || isNaN(v)) return "-";
@@ -810,13 +951,14 @@
 
     async function loadAll() {
       try {
-        const [overview, equityDaily, equitySnapshots, runs, orders, watchlist] = await Promise.all([
+        const [overview, equityDaily, equitySnapshots, runs, orders, watchlist, cashFlows] = await Promise.all([
           api("/api/overview"),
           api("/api/equity?mode=daily&days=90"),
           api("/api/equity?mode=snapshot&limit=120"),
           api("/api/runs?limit=15"),
           api("/api/orders?limit=60"),
           api("/api/watchlist"),
+          api("/api/cash-flows?limit=200"),
         ]);
         state = {
           overview,
@@ -825,6 +967,8 @@
           runs: runs.items || [],
           orders: orders.items || [],
           watchlist: watchlist.items || [],
+          cashFlows: cashFlows.items || [],
+          cashFlowSummary: cashFlows.summary || overview.cash_flow_summary || null,
         };
         render();
       } catch (e) {
@@ -877,6 +1021,18 @@
         banner.style.display = "none";
       }
 
+      const hint = ov.cash_flow_hint;
+      const hintEl = document.getElementById("cf-hint-banner");
+      if (hint && hint.to_timestamp !== dismissedHintTs) {
+        const verb = hint.flow_type === "DEPOSIT" ? "입금" : "출금";
+        const sign = hint.flow_type === "DEPOSIT" ? "+" : "-";
+        document.getElementById("cf-hint-text").textContent =
+          `입출금 감지 안내: 매매 없이 예수금이 약 ${sign}${fmtKRW(hint.estimated_amount_krw)} 변동했습니다. ${verb} 내역이라면 기록해 원금과 일일 리스크 기준을 보정하세요.`;
+        hintEl.style.display = "flex";
+      } else {
+        hintEl.style.display = "none";
+      }
+
       const baseOrigin = cfg.mcp_public_url || window.location.origin;
       const mcpHttpUrl = baseOrigin.replace(/\/$/, "") + (cfg.mcp_http_path || "/mcp");
       const restUrl = baseOrigin.replace(/\/$/, "") + "/api/tools";
@@ -911,6 +1067,20 @@
           `<span class="sub-item">예수금 ${fmtUSD(pf.us_cash)}</span><span class="sub-sep"> · </span><span class="sub-item">손익 <span class="${pf.us_pnl >= 0 ? 'pos' : 'neg'}">${pf.us_pnl >= 0 ? '+' : ''}${fmtUSD(pf.us_pnl)}</span></span>`;
         document.getElementById("positions-updated").textContent = `기준 시각: ${fmtTime(pf.timestamp)}`;
       }
+      const cfs = state.cashFlowSummary || ov.cash_flow_summary;
+      const prEl = document.getElementById("kpi-principal-return");
+      if (cfs && cfs.count > 0) {
+        const np = Number(cfs.net_profit_krw || 0);
+        const cls = np >= 0 ? "pos" : "neg";
+        const sign = np >= 0 ? "+" : "";
+        const pctStr = cfs.net_return_pct !== null && cfs.net_return_pct !== undefined
+          ? ` (${cfs.net_return_pct >= 0 ? "+" : ""}${Number(cfs.net_return_pct).toFixed(2)}%)`
+          : " (원금 회수 완료)";
+        prEl.innerHTML =
+          `투자원금 ${fmtKRW(cfs.net_invested_krw)} · 순손익 <span class="${cls}"><strong>${sign}${fmtKRW(np)}${pctStr}</strong></span>`;
+      } else {
+        prEl.textContent = "투자원금 미등록 · [입출금 관리] 탭에서 원금을 기록하면 순수익률이 표시됩니다";
+      }
       const dp = Number(risk.daily_change_pct || 0);
       const dpEl = document.getElementById("kpi-daily-pnl");
       dpEl.textContent = `${dp >= 0 ? "+" : ""}${dp.toFixed(2)}%`;
@@ -940,21 +1110,39 @@
       renderRuns(state.runs);
       renderOrders(state.orders);
       renderWatchlist(state.watchlist);
+      renderCashFlows(state.cashFlows, state.cashFlowSummary);
+    }
+
+    function computePrincipalAtDate(dateStr) {
+      if (!dateStr || !state.cashFlows.length) return null;
+      return state.cashFlows.reduce((acc, cf) => (
+        cf.flow_date <= dateStr ? acc + Number(cf.signed_amount_krw || 0) : acc
+      ), 0);
     }
 
     function renderEquityChart(items, mode = "daily") {
       const wrap = document.getElementById("equity-chart");
+      const legendEl = document.getElementById("chart-legend");
       if (!items.length) {
+        legendEl.style.display = "none";
         document.getElementById("chart-meta").textContent = mode === "daily" ? "일별 기록 없음" : "스냅샷 없음";
         wrap.innerHTML = `<div class="empty">아직 자산 스냅샷 데이터가 없습니다.</div>`;
         return;
       }
       const vals = items.map(i => Number(i.total_equity_krw || 0));
+      const hasPrincipal = state.cashFlows.length > 0;
+      const principalVals = hasPrincipal
+        ? items.map(i => Number(computePrincipalAtDate(getKstDateFromItem(i)) || 0))
+        : [];
+      const allVals = hasPrincipal ? [...vals, ...principalVals] : vals;
+
       const minV = Math.min(...vals);
       const maxV = Math.max(...vals);
-      const pad = Math.max((maxV - minV) * 0.15, maxV * 0.005 || 1);
-      const yMin = minV - pad;
-      const yMax = maxV + pad;
+      const scaleMin = Math.min(...allVals);
+      const scaleMax = Math.max(...allVals);
+      const pad = Math.max((scaleMax - scaleMin) * 0.15, scaleMax * 0.005 || 1);
+      const yMin = scaleMin - pad;
+      const yMax = scaleMax + pad;
       const w = Math.max(280, Math.round(wrap.clientWidth || 780));
       const h = Math.max(165, Math.round(wrap.clientHeight || 210));
       const pl = 12, pr = 12, pt = 18, pb = 28;
@@ -966,12 +1154,34 @@
         const label = mode === "daily"
           ? (items[idx].date || fmtShortDate(items[idx].timestamp))
           : fmtTime(items[idx].timestamp);
-        return [x, y, v, label, items[idx]];
+        const pVal = hasPrincipal ? principalVals[idx] : null;
+        return [x, y, v, label, pVal];
       });
       const lineD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
       const areaD = `${lineD} L${pts[pts.length - 1][0].toFixed(1)},${(h - pb).toFixed(1)} L${pts[0][0].toFixed(1)},${(h - pb).toFixed(1)} Z`;
-      const isUp = vals[vals.length - 1] >= vals[0];
+
+      let principalLineSvg = "";
+      if (hasPrincipal) {
+        const pPts = principalVals.map((pv, idx) => {
+          const x = items.length > 1 ? pl + idx * xStep : w / 2;
+          const y = pt + (1 - (pv - yMin) / (yMax - yMin)) * (h - pt - pb);
+          return [x, y];
+        });
+        if (pPts.length > 1) {
+          const pD = pPts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+          principalLineSvg = `<path d="${pD}" fill="none" stroke="#4f8cff" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.9"/>`;
+        } else {
+          principalLineSvg = `<line x1="${pl}" y1="${pPts[0][1].toFixed(1)}" x2="${w - pr}" y2="${pPts[0][1].toFixed(1)}" stroke="#4f8cff" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.85"/>`;
+        }
+      }
+
+      const isUp = hasPrincipal
+        ? vals[vals.length - 1] >= principalVals[principalVals.length - 1]
+        : vals[vals.length - 1] >= vals[0];
       const stroke = isUp ? "#22c55e" : "#ef4444";
+
+      legendEl.style.display = hasPrincipal ? "flex" : "none";
+      document.getElementById("legend-eq-color").style.background = stroke;
 
       if (mode === "daily") {
         document.getElementById("chart-meta").textContent = items.length === 1
@@ -1015,8 +1225,16 @@
           <line x1="${pl}" y1="${(h - pb + pt) / 2}" x2="${w - pr}" y2="${(h - pb + pt) / 2}" stroke="#263354" stroke-dasharray="4 4"/>
           <line x1="${pl}" y1="${h - pb}" x2="${w - pr}" y2="${h - pb}" stroke="#263354"/>
           ${items.length > 1 ? `<path d="${areaD}" fill="url(#eqGrad)"/>` : ""}
+          ${principalLineSvg}
           ${items.length > 1 ? `<path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
-          ${pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${items.length === 1 ? 5 : 3.4}" fill="${stroke}"><title>${esc(p[3])}: ${fmtKRW(p[2])}</title></circle>`).join("")}
+          ${pts.map(p => {
+            let tip = `${p[3]}: 총자산 ${fmtKRW(p[2])}`;
+            if (p[4] !== null) {
+              const diff = p[2] - p[4];
+              tip += ` · 원금 ${fmtKRW(p[4])} · 순손익 ${diff >= 0 ? "+" : ""}${fmtKRW(diff)}`;
+            }
+            return `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${items.length === 1 ? 5 : 3.4}" fill="${stroke}"><title>${esc(tip)}</title></circle>`;
+          }).join("")}
           ${axisLabels}
         </svg>
       `;
@@ -1209,6 +1427,119 @@
         toast("관심 종목을 삭제했습니다.");
         await loadAll();
       } catch (e) { toast(e.message, true); }
+    }
+
+    function renderCashFlows(items, summary) {
+      const dateInput = document.getElementById("cf-date");
+      if (dateInput && !dateInput.value) {
+        dateInput.value = getTodayKstDate();
+      }
+
+      const seedBtn = document.getElementById("btn-seed-principal");
+      const curEq = Number(state.overview?.portfolio?.total_equity_krw || 0);
+      seedBtn.style.display = (!items.length && curEq > 0) ? "inline-flex" : "none";
+
+      const s = summary || { count: 0, total_deposited_krw: 0, total_withdrawn_krw: 0, net_invested_krw: 0, net_profit_krw: null, net_return_pct: null };
+      const np = s.net_profit_krw;
+      const npCls = np === null || np === undefined ? "" : (np >= 0 ? "pos" : "neg");
+      const npText = np === null || np === undefined
+        ? "-"
+        : `${np >= 0 ? "+" : ""}${fmtKRW(np)}` + (s.net_return_pct !== null && s.net_return_pct !== undefined ? ` (${s.net_return_pct >= 0 ? "+" : ""}${Number(s.net_return_pct).toFixed(2)}%)` : "");
+
+      document.getElementById("cf-summary-grid").innerHTML = [
+        ["누적 입금", fmtKRW(s.total_deposited_krw), ""],
+        ["누적 출금", fmtKRW(s.total_withdrawn_krw), ""],
+        ["순 투자 원금", fmtKRW(s.net_invested_krw), ""],
+        ["누적 순수익 (수익률)", npText, npCls],
+      ].map(([k, v, cls]) => (
+        `<div class="risk-item"><div class="k">${esc(k)}</div><div class="v ${cls}">${esc(v)}</div></div>`
+      )).join("");
+
+      const body = document.getElementById("cashflows-body");
+      if (!items.length) {
+        body.innerHTML = `<tr class="empty-row"><td colspan="7" class="empty">아직 등록된 입출금 기록이 없습니다. 초기 원금이나 입출금을 기록하면 순수익률과 일일 리스크 기준이 자동 보정됩니다.</td></tr>`;
+        return;
+      }
+      body.innerHTML = items.map(cf => {
+        const isDep = cf.flow_type === "DEPOSIT";
+        const sign = isDep ? "+" : "-";
+        const cls = isDep ? "pos" : "neg";
+        return `
+          <tr>
+            <td data-label="일자">${esc(cf.flow_date)}</td>
+            <td data-label="구분"><span class="pill ${isDep ? 'green' : 'red'}">${isDep ? '입금' : '출금'}</span></td>
+            <td data-label="입력 금액" class="num ${cls}">${sign}${fmtPrice(cf.amount, cf.currency)}</td>
+            <td data-label="원화 환산" class="num ${cls}">${sign}${fmtKRW(cf.amount_krw)}</td>
+            <td data-label="기준자산 보정"><span class="pill ${cf.apply_to_daily_baseline ? 'blue' : ''}">${cf.apply_to_daily_baseline ? '적용' : '미적용'}</span></td>
+            <td data-label="메모" class="td-msg">${esc(cf.note || "-")}</td>
+            <td data-label="작업" class="cell-actions">
+              <div class="wl-actions" style="grid-template-columns:1fr;">
+                <button class="danger" onclick="deleteCashFlow(${cf.id})">삭제</button>
+              </div>
+            </td>
+          </tr>`;
+      }).join("");
+    }
+
+    async function addCashFlow(e) {
+      e.preventDefault();
+      const payload = {
+        flow_date: document.getElementById("cf-date").value || getTodayKstDate(),
+        flow_type: document.getElementById("cf-type").value,
+        currency: document.getElementById("cf-currency").value,
+        amount: Number(document.getElementById("cf-amount").value),
+        apply_to_daily_baseline: document.getElementById("cf-adjust-baseline").checked,
+        note: document.getElementById("cf-note").value.trim(),
+      };
+      try {
+        await api("/api/cash-flows", { method: "POST", body: JSON.stringify(payload) });
+        document.getElementById("cf-amount").value = "";
+        document.getElementById("cf-note").value = "";
+        document.getElementById("cf-adjust-baseline").checked = true;
+        toast(payload.flow_type === "DEPOSIT" ? "입금 기록을 저장했습니다." : "출금 기록을 저장했습니다.");
+        await loadAll();
+      } catch (err) { toast("저장 실패: " + err.message, true); }
+    }
+
+    async function deleteCashFlow(id) {
+      try {
+        await api(`/api/cash-flows/${id}`, { method: "DELETE" });
+        toast("입출금 기록을 삭제했습니다.");
+        await loadAll();
+      } catch (err) { toast("삭제 실패: " + err.message, true); }
+    }
+
+    function prefillCurrentBalanceAsPrincipal() {
+      const curEq = Math.round(Number(state.overview?.portfolio?.total_equity_krw || 0));
+      if (curEq <= 0) return;
+      document.getElementById("cf-date").value = getTodayKstDate();
+      document.getElementById("cf-type").value = "DEPOSIT";
+      document.getElementById("cf-currency").value = "KRW";
+      document.getElementById("cf-amount").value = curEq;
+      document.getElementById("cf-note").value = "초기 원금";
+      document.getElementById("cf-adjust-baseline").checked = false;
+      toast("현재 잔고를 초기 원금으로 채웠습니다. [기록 저장]을 눌러 확정하세요.");
+    }
+
+    function applyCashFlowHint() {
+      const hint = state.overview?.cash_flow_hint;
+      if (!hint) return;
+      const tabBtn = document.getElementById("tab-btn-cashflows");
+      if (tabBtn) switchTab("cashflows", tabBtn);
+      document.getElementById("cf-date").value = getTodayKstDate();
+      document.getElementById("cf-type").value = hint.flow_type;
+      document.getElementById("cf-currency").value = "KRW";
+      document.getElementById("cf-amount").value = Math.round(Number(hint.estimated_amount_krw || 0));
+      document.getElementById("cf-note").value = hint.flow_type === "DEPOSIT" ? "추가 입금" : "출금";
+      document.getElementById("cf-adjust-baseline").checked = true;
+      document.getElementById("cf-amount").focus();
+      toast("감지된 금액을 입력란에 채웠습니다. 확인 후 [기록 저장]을 누르세요.");
+    }
+
+    function dismissCashFlowHint() {
+      const hint = state.overview?.cash_flow_hint;
+      if (hint) dismissedHintTs = hint.to_timestamp;
+      document.getElementById("cf-hint-banner").style.display = "none";
     }
 
     function toggleRiskEditor(forceOpen) {

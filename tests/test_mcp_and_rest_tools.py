@@ -266,3 +266,67 @@ def test_daily_equity_aggregation_and_cron_snapshot() -> None:
         assert body["mode"] == "daily"
         assert len(body["items"]) == 1
         assert len(body["items"][0]["date"]) == 10
+
+
+def test_cash_flow_ledger_baseline_adjustment_and_hint() -> None:
+    cfg = _settings(dry_run=True)
+    service = build_test_service(cfg, risk_config=RiskConfig(allow_off_hours_execution=True))
+    app = create_app(settings=cfg, service=service)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # Initial overview creates first snapshot (~24,000,000 KRW in FakeBroker) and sets daily baseline
+        ov0 = client.get("/api/overview").json()
+        initial_eq = float(ov0["portfolio"]["total_equity_krw"])
+        assert ov0["cash_flow_summary"]["count"] == 0
+        assert ov0["cash_flow_hint"] is None
+
+        # 1) Record existing balance as initial principal (apply_to_daily_baseline=False -> daily_change stays 0%)
+        r_init = client.post(
+            "/api/cash-flows",
+            json={
+                "flow_type": "DEPOSIT",
+                "currency": "KRW",
+                "amount": initial_eq,
+                "apply_to_daily_baseline": False,
+                "note": "초기 원금",
+            },
+        )
+        assert r_init.status_code == 200
+        assert r_init.json()["adjusted_daily_baseline"] is None
+        ov1 = client.get("/api/overview").json()
+        assert ov1["risk"]["daily_change_pct"] == 0.0
+        assert ov1["cash_flow_summary"]["net_invested_krw"] == round(initial_eq, 0)
+        assert ov1["cash_flow_summary"]["net_profit_krw"] == 0.0
+
+        # 2) Simulate user depositing +1,000,000 KRW into KIS without recording yet
+        service.broker.kr_cash += 1_000_000.0
+        assert client.post("/api/refresh-portfolio").status_code == 200
+        ov_unrecorded = client.get("/api/overview").json()
+        assert ov_unrecorded["cash_flow_hint"] is not None
+        assert ov_unrecorded["cash_flow_hint"]["flow_type"] == "DEPOSIT"
+        assert ov_unrecorded["cash_flow_hint"]["estimated_amount_krw"] == 1_000_000.0
+
+        # 3) Record the +1,000,000 KRW deposit (apply_to_daily_baseline=True -> daily baseline shifts +1,000,000!)
+        r_dep = client.post(
+            "/api/cash-flows",
+            json={
+                "flow_type": "DEPOSIT",
+                "currency": "KRW",
+                "amount": 1_000_000,
+                "apply_to_daily_baseline": True,
+                "note": "추가 입금",
+            },
+        )
+        assert r_dep.status_code == 200
+        dep_id = r_dep.json()["item"]["id"]
+        assert r_dep.json()["adjusted_daily_baseline"] == pytest.approx(initial_eq + 1_000_000.0, abs=1.0)
+
+        ov_after = client.get("/api/overview").json()
+        assert ov_after["risk"]["daily_change_pct"] == 0.0
+        assert ov_after["cash_flow_summary"]["net_profit_krw"] == 0.0
+        assert ov_after["cash_flow_hint"] is None
+
+        # 4) Delete the deposit -> baseline cleanly reverses back
+        r_del = client.delete(f"/api/cash-flows/{dep_id}")
+        assert r_del.status_code == 200
+        assert r_del.json()["adjusted_daily_baseline"] == pytest.approx(initial_eq, abs=1.0)
