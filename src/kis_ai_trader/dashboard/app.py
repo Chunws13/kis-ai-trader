@@ -600,6 +600,15 @@ def create_app(
     def tool_watchlist(market: str = "ALL", enabled_only: bool = True) -> dict[str, Any]:
         return tool_service.get_watchlist(market=market, enabled_only=enabled_only)
 
+    @app.post("/api/tools/scan-watchlist-ma60", tags=["AI Agent Tools"])
+    async def tool_scan_watchlist_ma60(force: bool = True) -> dict[str, Any]:
+        try:
+            scan_res = await run_in_threadpool(tool_service.scan_watchlist_ma60, force=force)
+            view = tool_service.get_watchlist_with_ma60()
+            return {**scan_res, "summary": view["summary"], "items": view["items"]}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/tools/quote", tags=["AI Agent Tools"])
     async def tool_quote(market: str, symbol: str, exchange: str = "") -> dict[str, Any]:
         try:

@@ -474,7 +474,7 @@ class TradingToolService:
         exchange: str = "",
         name: str = "",
         item_id: int | None = None,
-        enabled: bool = True,
+        enabled: bool | None = None,
     ) -> dict[str, Any]:
         op = operation.strip().lower()
         if op == "add":
@@ -487,15 +487,54 @@ class TradingToolService:
                 symbol=symbol,
                 exchange=ex,
                 name=name or symbol.upper(),
-                enabled=enabled,
+                enabled=True if enabled is None else bool(enabled),
             )
             return {"ok": True, "operation": "add", "item": item.model_dump()}
+
+        if op == "update":
+            existing_items = self.db.list_watchlist(enabled_only=False)
+            target: WatchlistItem | None = None
+            if item_id is not None:
+                target = next((w for w in existing_items if w.id == item_id), None)
+            if target is None and symbol.strip():
+                mkt_lookup = Market(market.strip().upper())
+                sym_lookup = symbol.strip().upper()
+                target = next(
+                    (w for w in existing_items if w.market == mkt_lookup and w.symbol.upper() == sym_lookup),
+                    None,
+                )
+            if target is None:
+                if not symbol.strip():
+                    raise ValueError("수정할 종목의 item_id 또는 symbol을 입력하세요.")
+                mkt = Market(market.strip().upper())
+                ex = normalize_exchange_for_order(mkt, exchange)
+                item = self.db.upsert_watchlist_item(
+                    market=mkt,
+                    symbol=symbol,
+                    exchange=ex,
+                    name=name or symbol.upper(),
+                    enabled=True if enabled is None else bool(enabled),
+                )
+                return {"ok": True, "operation": "update", "item": item.model_dump()}
+
+            new_ex = normalize_exchange_for_order(target.market, exchange or target.exchange)
+            new_name = name.strip() or target.name or target.symbol
+            new_enabled = target.enabled if enabled is None else bool(enabled)
+            item = self.db.upsert_watchlist_item(
+                market=target.market,
+                symbol=target.symbol,
+                exchange=new_ex,
+                name=new_name,
+                enabled=new_enabled,
+            )
+            return {"ok": True, "operation": "update", "item": item.model_dump()}
 
         if op == "toggle":
             if item_id is None:
                 raise ValueError("toggle 작업에는 item_id가 필요합니다.")
-            ok = self.db.toggle_watchlist_item(item_id, enabled)
-            return {"ok": ok, "operation": "toggle", "item_id": item_id, "enabled": enabled}
+            target_enabled = True if enabled is None else bool(enabled)
+            ok = self.db.toggle_watchlist_item(item_id, target_enabled)
+            return {"ok": ok, "operation": "toggle", "item_id": item_id, "enabled": target_enabled}
 
         if op == "delete":
             if item_id is None:
@@ -503,7 +542,7 @@ class TradingToolService:
             ok = self.db.delete_watchlist_item(item_id)
             return {"ok": ok, "operation": "delete", "item_id": item_id}
 
-        raise ValueError(f"지원하지 않는 operation입니다: {operation} (add | toggle | delete)")
+        raise ValueError(f"지원하지 않는 operation입니다: {operation} (add | update | toggle | delete)")
 
     # ------------------------------------------------------------------
     # Quotes, Technical Indicators & News

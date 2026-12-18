@@ -123,7 +123,7 @@ def create_mcp_server(
 
     @mcp.tool(
         name="manage_watchlist",
-        description="관심 종목을 추가('add'), 활성/비활성 전환('toggle'), 삭제('delete')합니다.",
+        description="관심 종목을 추가('add'), 수정('update'), 활성/비활성 전환('toggle'), 삭제('delete')합니다.",
         annotations=mutate_safe,
     )
     def manage_watchlist(
@@ -133,7 +133,7 @@ def create_mcp_server(
         exchange: str = "",
         name: str = "",
         item_id: int | None = None,
-        enabled: bool = True,
+        enabled: bool | None = None,
     ) -> dict[str, Any]:
         return service.manage_watchlist(
             operation=operation,
@@ -144,6 +144,20 @@ def create_mcp_server(
             item_id=item_id,
             enabled=enabled,
         )
+
+    @mcp.tool(
+        name="scan_watchlist_ma60",
+        description=(
+            "관심 종목 전체(활성·비활성 후보 포함)의 일봉 데이터를 조회해 60일 이동평균선(MA60) 이격률, "
+            "상태(상회/근접/하단), ATR(14), 5일 등락률 스냅샷을 별도 테이블(watchlist_ma60_snapshots)에 저장하고 "
+            "MA60 이격률 내림차순 결과를 반환합니다. 관심 종목을 추가·수정한 직후 force=true로 호출하면 즉시 반영됩니다."
+        ),
+        annotations=mutate_safe,
+    )
+    def scan_watchlist_ma60(force: bool = True) -> dict[str, Any]:
+        scan_res = service.scan_watchlist_ma60(force=force)
+        view = service.get_watchlist_with_ma60()
+        return {**scan_res, "summary": view["summary"], "items": view["items"]}
 
     @mcp.tool(
         name="get_stock_quote",

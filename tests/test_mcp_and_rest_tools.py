@@ -38,6 +38,7 @@ async def test_mcp_server_tools_and_risk_enforcement() -> None:
         "get_market_status",
         "get_watchlist",
         "manage_watchlist",
+        "scan_watchlist_ma60",
         "get_stock_quote",
         "get_watchlist_quotes",
         "get_stock_technical_analysis",
@@ -605,9 +606,17 @@ def test_watchlist_ma60_scanner_schedule_sorting_and_select_only_read() -> None:
         assert samsung["close_price"] > 0 and samsung["ma60"] > 0
         assert samsung["atr_14"] is not None and samsung["return_5d_pct"] is not None
 
-        # 7) Existing watchlist CRUD (add / toggle / delete) still works cleanly
+        # 7) Existing watchlist CRUD (add / update / toggle / delete) + REST scan tool work cleanly
         r_add = client.post("/api/watchlist", json={"market": "KR", "symbol": "445290", "exchange": "KRX", "name": "KODEX 로봇액티브"})
         assert r_add.status_code == 200
         new_id = r_add.json()["item"]["id"]
-        assert client.patch(f"/api/watchlist/{new_id}", json={"enabled": False}).status_code == 200
+        upd = service.manage_watchlist("update", item_id=new_id, name="KODEX 로봇액티브(수정)", enabled=False)
+        assert upd["ok"] is True
+        assert upd["item"]["name"] == "KODEX 로봇액티브(수정)"
+        assert upd["item"]["enabled"] is False
+        r_tool_scan = client.post("/api/tools/scan-watchlist-ma60?force=true")
+        assert r_tool_scan.status_code == 200
+        assert r_tool_scan.json()["scanned"] is True
+        assert any(i["symbol"] == "445290" for i in r_tool_scan.json()["items"])
+        assert client.patch(f"/api/watchlist/{new_id}", json={"enabled": True}).status_code == 200
         assert client.delete(f"/api/watchlist/{new_id}").status_code == 200
