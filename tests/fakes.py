@@ -35,6 +35,8 @@ from kis_ai_trader.models import (
     ToolCallTrace,
     TradeDecision,
     WatchlistItem,
+    WatchlistMa60Snapshot,
+    WatchlistMa60Status,
     utc_now_iso,
 )
 from kis_ai_trader.risk.manager import RiskManager
@@ -56,7 +58,8 @@ class FakeDatabase:
         self._orders: list[dict[str, Any]] = []
         self._snapshots: list[dict[str, Any]] = []
         self._cash_flows: list[CashFlowItem] = []
-        self._seq = {"watchlist": 0, "runs": 0, "decisions": 0, "orders": 0, "snapshots": 0, "cash_flows": 0}
+        self._wl_ma60_snapshots: dict[tuple[str, str, str], WatchlistMa60Snapshot] = {}
+        self._seq = {"watchlist": 0, "runs": 0, "decisions": 0, "orders": 0, "snapshots": 0, "cash_flows": 0, "wl_ma60": 0}
 
     def _next_id(self, name: str) -> int:
         self._seq[name] += 1
@@ -263,6 +266,40 @@ class FakeDatabase:
             before = len(self._watchlist)
             self._watchlist = [r for r in self._watchlist if r["id"] != item_id]
             return len(self._watchlist) < before
+
+    def upsert_watchlist_ma60_snapshots(self, snapshots: list[WatchlistMa60Snapshot]) -> list[WatchlistMa60Snapshot]:
+        saved: list[WatchlistMa60Snapshot] = []
+        with self._lock:
+            for s in snapshots:
+                key = (s.scan_date, s.market.value, s.symbol.strip().upper())
+                existing = self._wl_ma60_snapshots.get(key)
+                rec_id = existing.id if existing and existing.id is not None else self._next_id("wl_ma60")
+                item = s.model_copy(update={"id": rec_id, "symbol": s.symbol.strip().upper(), "exchange": s.exchange.strip().upper()})
+                self._wl_ma60_snapshots[key] = item
+                saved.append(item.model_copy())
+        return saved
+
+    def get_latest_watchlist_ma60_snapshots(self) -> list[WatchlistMa60Snapshot]:
+        with self._lock:
+            ordered = sorted(
+                self._wl_ma60_snapshots.values(),
+                key=lambda s: (s.scan_date, s.scanned_at, s.id or 0),
+                reverse=True,
+            )
+            latest: dict[tuple[str, str], WatchlistMa60Snapshot] = {}
+            for snap in ordered:
+                key = (snap.market.value, snap.symbol)
+                if key not in latest:
+                    latest[key] = snap.model_copy()
+            return list(latest.values())
+
+    def has_watchlist_ma60_scan_for_date(self, scan_date: str, *, min_scanned_at_iso: str | None = None) -> bool:
+        with self._lock:
+            return any(
+                s.scan_date == scan_date
+                and (min_scanned_at_iso is None or s.scanned_at >= min_scanned_at_iso)
+                for s in self._wl_ma60_snapshots.values()
+            )
 
     def create_agent_run(self, run_uid: str, markets: list[Market], mode: str, dry_run: bool, model_name: str) -> int:
         with self._lock:

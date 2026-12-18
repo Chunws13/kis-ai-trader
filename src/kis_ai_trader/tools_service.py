@@ -25,6 +25,10 @@ from kis_ai_trader.models import (
     TradeAction,
     TradeDecision,
     WatchlistItem,
+    WatchlistMa60Snapshot,
+    WatchlistMa60Status,
+    classify_ma60_gap,
+    utc_now_iso,
 )
 from kis_ai_trader.risk.manager import RiskManager
 
@@ -152,7 +156,7 @@ class TradingToolService:
         for order in self.db.get_recent_orders(limit=100):
             if str(order.get("side") or "").upper() != "BUY":
                 continue
-            if str(order.get("status") or "").upper() not in {"SUBMITTED", "DRY_RUN"}:
+            if str(order.get("status") or "").upper() not in {"SUBMITTED", "FILLED", "PARTIAL", "DRY_RUN"}:
                 continue
             okey = position_target_key(str(order.get("market") or ""), str(order.get("symbol") or ""))
             if okey not in recent_buys:
@@ -288,6 +292,178 @@ class TradingToolService:
         mkt = Market(filt) if filt in {"KR", "US"} else None
         items = self.db.list_watchlist(market=mkt, enabled_only=enabled_only)
         return {"items": [w.model_dump() for w in items]}
+
+    def get_watchlist_with_ma60(self) -> dict[str, Any]:
+        """Read-only DB SELECT merging watchlist, latest MA60 snapshots, and held positions.
+
+        Never calls live KIS API; sorts by MA60 gap descending (unscanned items last).
+        """
+        watchlist_items = self.db.list_watchlist(enabled_only=False)
+        ma60_snaps = self.db.get_latest_watchlist_ma60_snapshots()
+        snap_by_key = {(s.market.value, s.symbol.upper()): s for s in ma60_snaps}
+
+        latest_pf = self.db.get_latest_snapshot()
+        held_qty_by_key: dict[tuple[str, str], int] = {}
+        if latest_pf:
+            for pos in latest_pf.get("positions") or []:
+                qty = int(pos.get("quantity") or 0)
+                if qty <= 0:
+                    continue
+                raw_mkt = pos.get("market") or "KR"
+                mkt_str = raw_mkt.value if isinstance(raw_mkt, Market) else str(raw_mkt).strip().upper()
+                sym = str(pos.get("symbol") or "").strip().upper()
+                if sym:
+                    held_qty_by_key[(mkt_str, sym)] = qty
+
+        merged: list[dict[str, Any]] = []
+        last_scanned_at: str | None = None
+        last_scan_date: str | None = None
+        counts = {"ABOVE": 0, "NEAR": 0, "BELOW": 0, "UNKNOWN": 0}
+        held_count = 0
+
+        for w in watchlist_items:
+            key = (w.market.value, w.symbol.upper())
+            snap = snap_by_key.get(key)
+            held_qty = held_qty_by_key.get(key, 0)
+            is_held = held_qty > 0
+            if is_held:
+                held_count += 1
+
+            status = snap.ma60_status.value if snap else WatchlistMa60Status.UNKNOWN.value
+            counts[status] = counts.get(status, 0) + 1
+
+            if snap and snap.scanned_at:
+                if last_scanned_at is None or snap.scanned_at > last_scanned_at:
+                    last_scanned_at = snap.scanned_at
+                    last_scan_date = snap.scan_date
+
+            merged.append(
+                {
+                    **w.model_dump(),
+                    "currency": "USD" if w.market == Market.US else "KRW",
+                    "is_held": is_held,
+                    "held_quantity": held_qty,
+                    "close_price": snap.close_price if snap else None,
+                    "ma60": snap.ma60 if snap else None,
+                    "ma60_gap_pct": snap.ma60_gap_pct if snap else None,
+                    "ma60_status": status,
+                    "atr_14": snap.atr_14 if snap else None,
+                    "return_5d_pct": snap.return_5d_pct if snap else None,
+                    "latest_bar_date": snap.latest_bar_date if snap else "",
+                    "scan_date": snap.scan_date if snap else "",
+                    "scanned_at": snap.scanned_at if snap else "",
+                }
+            )
+
+        # Default sort: MA60 gap descending (items with no scan/MA60 placed at the bottom)
+        merged.sort(
+            key=lambda item: (
+                0 if item["ma60_gap_pct"] is not None else 1,
+                -(float(item["ma60_gap_pct"])) if item["ma60_gap_pct"] is not None else 0.0,
+                str(item["symbol"]),
+            )
+        )
+
+        return {
+            "items": merged,
+            "last_scanned_at": last_scanned_at,
+            "last_scan_date": last_scan_date,
+            "summary": {
+                "total": len(merged),
+                "above_count": counts["ABOVE"],
+                "near_count": counts["NEAR"],
+                "below_count": counts["BELOW"],
+                "unknown_count": counts["UNKNOWN"],
+                "held_count": held_count,
+            },
+        }
+
+    def scan_watchlist_ma60(
+        self,
+        *,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Scan daily bars for all watchlist candidates and persist MA60 snapshots.
+
+        When `force=False` (scheduled mode): runs only on weekdays after 15:40 KST
+        and at most once per KST scan_date.
+        """
+        now_kst = (now or datetime.now(timezone.utc)).astimezone(KST)
+        today_kst = now_kst.strftime("%Y-%m-%d")
+
+        if not force:
+            is_weekday = now_kst.weekday() < 5
+            after_close = (now_kst.hour, now_kst.minute) >= (15, 40)
+            if not (is_weekday and after_close):
+                return {
+                    "ok": True,
+                    "scanned": False,
+                    "reason": "outside_scan_window",
+                    "scan_date": today_kst,
+                    "kst_time": now_kst.strftime("%H:%M"),
+                }
+            post_close_cutoff_utc = (
+                now_kst.replace(hour=15, minute=40, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+            )
+            if self.db.has_watchlist_ma60_scan_for_date(today_kst, min_scanned_at_iso=post_close_cutoff_utc):
+                return {
+                    "ok": True,
+                    "scanned": False,
+                    "reason": "already_scanned_today",
+                    "scan_date": today_kst,
+                }
+
+        watchlist_items = self.db.list_watchlist(enabled_only=False)
+        if not watchlist_items:
+            return {
+                "ok": True,
+                "scanned": False,
+                "reason": "empty_watchlist",
+                "scan_date": today_kst,
+                "scanned_count": 0,
+            }
+
+        scanned_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        snapshots: list[WatchlistMa60Snapshot] = []
+        errors: list[str] = []
+
+        for item in watchlist_items:
+            try:
+                bars = self.broker.get_daily_ohlcv(item.market, item.symbol, exchange=item.exchange, days=90)
+                tech = compute_technical_summary(item.market, item.symbol, item.exchange, bars)
+                gap_pct, ma60_status = classify_ma60_gap(tech.latest_close, tech.sma_60)
+                snapshots.append(
+                    WatchlistMa60Snapshot(
+                        scan_date=today_kst,
+                        market=item.market,
+                        symbol=item.symbol.upper(),
+                        exchange=item.exchange.upper(),
+                        name=item.name or item.symbol.upper(),
+                        latest_bar_date=tech.latest_date,
+                        close_price=tech.latest_close,
+                        ma60=tech.sma_60,
+                        ma60_gap_pct=gap_pct,
+                        ma60_status=ma60_status,
+                        atr_14=tech.atr_14,
+                        return_5d_pct=tech.return_5d_pct,
+                        scanned_at=scanned_at,
+                    )
+                )
+            except Exception as exc:
+                logger.warning("MA60 scan failed for %s:%s: %s", item.market.value, item.symbol, exc)
+                errors.append(f"{item.market.value}:{item.symbol}: {exc}")
+
+        saved = self.db.upsert_watchlist_ma60_snapshots(snapshots) if snapshots else []
+        return {
+            "ok": True,
+            "scanned": True,
+            "scan_date": today_kst,
+            "scanned_at": scanned_at,
+            "scanned_count": len(saved),
+            "total_watchlist": len(watchlist_items),
+            "errors": errors,
+        }
 
     def manage_watchlist(
         self,

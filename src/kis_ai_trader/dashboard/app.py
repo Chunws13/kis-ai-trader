@@ -381,7 +381,14 @@ def create_app(
 
     @app.get("/api/watchlist", tags=["Dashboard"])
     def get_watchlist() -> dict[str, Any]:
-        return {"items": [w.model_dump() for w in tool_service.db.list_watchlist()]}
+        return tool_service.get_watchlist_with_ma60()
+
+    @app.post("/api/watchlist/scan", tags=["Dashboard"])
+    async def scan_watchlist_manual() -> dict[str, Any]:
+        try:
+            return await run_in_threadpool(tool_service.scan_watchlist_ma60, force=True)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/api/watchlist", tags=["Dashboard"])
     def add_watchlist(payload: WatchlistCreateRequest) -> dict[str, Any]:
@@ -497,17 +504,37 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @app.api_route("/api/cron/watchlist-scan", methods=["GET", "POST"], tags=["System"])
+    async def cron_watchlist_scan(force: bool = False) -> dict[str, Any]:
+        """Scheduled weekday post-close (15:40+ KST) once-daily MA60 scan for watchlist candidates.
+
+        Always returns HTTP 200 so external cron jobs are not disabled on transient errors.
+        """
+        try:
+            return await run_in_threadpool(tool_service.scan_watchlist_ma60, force=force)
+        except Exception as exc:
+            logger.warning("Cron watchlist MA60 scan skipped due to error: %s", exc)
+            return {"ok": False, "scanned": False, "error": str(exc)}
+
     @app.api_route("/api/cron/snapshot", methods=["GET", "POST"], tags=["System"])
     async def cron_snapshot(min_interval_minutes: int = 60) -> dict[str, Any]:
         """Keep-alive & scheduled snapshot endpoint for external cron (e.g. cron-job.org).
 
         Records a fresh KIS portfolio snapshot at most once per `min_interval_minutes`
-        (or once a new KST date starts, with a 5-minute hard anti-spam floor).
+        (or once a new KST date starts, with a 5-minute hard anti-spam floor), and
+        automatically triggers the once-daily weekday post-close (15:40+ KST) watchlist MA60 scan.
         Always returns HTTP 200 so external cron jobs are not disabled during KIS maintenance.
         """
         interval = min(max(int(min_interval_minutes), 5), 1440)
         now_utc = datetime.now(timezone.utc)
         now_kst_date = now_utc.astimezone(KST).strftime("%Y-%m-%d")
+
+        async def _try_daily_watchlist_scan() -> dict[str, Any] | None:
+            try:
+                return await run_in_threadpool(tool_service.scan_watchlist_ma60, force=False)
+            except Exception as exc:
+                logger.warning("Piggyback watchlist MA60 scan failed: %s", exc)
+                return {"ok": False, "scanned": False, "error": str(exc)}
 
         latest = tool_service.db.get_latest_snapshot()
         if latest and latest.get("timestamp"):
@@ -522,6 +549,7 @@ def create_app(
                 last_kst_date = last_dt.astimezone(KST).strftime("%Y-%m-%d")
                 is_new_day = last_kst_date != now_kst_date
                 if elapsed_min < 5.0 or (not is_new_day and elapsed_min < interval):
+                    wl_scan = await _try_daily_watchlist_scan()
                     return {
                         "ok": True,
                         "recorded": False,
@@ -530,17 +558,20 @@ def create_app(
                         "elapsed_minutes": round(elapsed_min, 1),
                         "last_timestamp": latest["timestamp"],
                         "total_equity_krw": latest.get("total_equity_krw"),
+                        "watchlist_scan": wl_scan,
                     }
             except ValueError:
                 pass
 
         try:
             summary = await run_in_threadpool(tool_service.refresh_portfolio_snapshot)
+            wl_scan = await _try_daily_watchlist_scan()
             return {
                 "ok": True,
                 "recorded": True,
                 "timestamp": summary.timestamp,
                 "total_equity_krw": summary.total_equity_krw,
+                "watchlist_scan": wl_scan,
             }
         except Exception as exc:
             logger.warning("Cron portfolio snapshot skipped due to error: %s", exc)

@@ -22,6 +22,8 @@ from kis_ai_trader.models import (
     ToolCallTrace,
     TradeDecision,
     WatchlistItem,
+    WatchlistMa60Snapshot,
+    WatchlistMa60Status,
     utc_now_iso,
 )
 
@@ -208,6 +210,9 @@ class TradingRepository(Protocol):
     def upsert_watchlist_item(self, market: Market, symbol: str, exchange: str, name: str = "", enabled: bool = True) -> WatchlistItem: ...
     def toggle_watchlist_item(self, item_id: int, enabled: bool) -> bool: ...
     def delete_watchlist_item(self, item_id: int) -> bool: ...
+    def upsert_watchlist_ma60_snapshots(self, snapshots: list[WatchlistMa60Snapshot]) -> list[WatchlistMa60Snapshot]: ...
+    def get_latest_watchlist_ma60_snapshots(self) -> list[WatchlistMa60Snapshot]: ...
+    def has_watchlist_ma60_scan_for_date(self, scan_date: str, *, min_scanned_at_iso: str | None = None) -> bool: ...
     def create_agent_run(self, run_uid: str, markets: list[Market], mode: str, dry_run: bool, model_name: str) -> int: ...
     def complete_agent_run(self, run_id: int, status: str, market_summary: str, tool_trace: list[ToolCallTrace], error_message: str | None = None) -> None: ...
     def record_decision(self, run_id: int, decision: TradeDecision, risk_result: RiskCheckResult, execution_status: OrderStatus) -> int: ...
@@ -646,6 +651,84 @@ class SupabaseDatabase:
             params={"id": f"eq.{item_id}"},
             prefer="return=representation",
         )
+        return isinstance(rows, list) and len(rows) > 0
+
+    # --- Watchlist MA60 Daily Snapshots (separate table) ---
+    @staticmethod
+    def _row_to_ma60_snapshot(row: dict[str, Any]) -> WatchlistMa60Snapshot:
+        return WatchlistMa60Snapshot(
+            id=int(row["id"]) if row.get("id") is not None else None,
+            scan_date=str(row["scan_date"])[:10],
+            market=Market(str(row["market"]).upper()),
+            symbol=str(row["symbol"]).strip().upper(),
+            exchange=str(row.get("exchange") or "KRX").strip().upper(),
+            name=str(row.get("name") or ""),
+            latest_bar_date=str(row.get("latest_bar_date") or ""),
+            close_price=float(row.get("close_price") or 0.0),
+            ma60=float(row["ma60"]) if row.get("ma60") is not None else None,
+            ma60_gap_pct=float(row["ma60_gap_pct"]) if row.get("ma60_gap_pct") is not None else None,
+            ma60_status=WatchlistMa60Status(str(row.get("ma60_status") or "UNKNOWN").upper()),
+            atr_14=float(row["atr_14"]) if row.get("atr_14") is not None else None,
+            return_5d_pct=float(row["return_5d_pct"]) if row.get("return_5d_pct") is not None else None,
+            scanned_at=str(row.get("scanned_at") or ""),
+        )
+
+    def upsert_watchlist_ma60_snapshots(self, snapshots: list[WatchlistMa60Snapshot]) -> list[WatchlistMa60Snapshot]:
+        if not snapshots:
+            return []
+        payload = [
+            {
+                "scan_date": s.scan_date,
+                "market": s.market.value,
+                "symbol": s.symbol.strip().upper(),
+                "exchange": s.exchange.strip().upper(),
+                "name": s.name,
+                "latest_bar_date": s.latest_bar_date,
+                "close_price": float(s.close_price),
+                "ma60": s.ma60,
+                "ma60_gap_pct": s.ma60_gap_pct,
+                "ma60_status": s.ma60_status.value,
+                "atr_14": s.atr_14,
+                "return_5d_pct": s.return_5d_pct,
+                "scanned_at": s.scanned_at or utc_now_iso(),
+            }
+            for s in snapshots
+        ]
+        rows = self._request(
+            "POST",
+            "watchlist_ma60_snapshots",
+            params={"on_conflict": "scan_date,market,symbol"},
+            json_body=payload,
+            prefer="resolution=merge-duplicates,return=representation",
+        ) or []
+        return [self._row_to_ma60_snapshot(r) for r in rows]
+
+    def get_latest_watchlist_ma60_snapshots(self) -> list[WatchlistMa60Snapshot]:
+        rows = self._request(
+            "GET",
+            "watchlist_ma60_snapshots",
+            params={
+                "select": (
+                    "id,scan_date,market,symbol,exchange,name,latest_bar_date,"
+                    "close_price,ma60,ma60_gap_pct,ma60_status,atr_14,return_5d_pct,scanned_at"
+                ),
+                "order": "scan_date.desc,scanned_at.desc,id.desc",
+                "limit": "300",
+            },
+        ) or []
+        latest_by_symbol: dict[tuple[str, str], WatchlistMa60Snapshot] = {}
+        for row in rows:
+            snap = self._row_to_ma60_snapshot(row)
+            key = (snap.market.value, snap.symbol)
+            if key not in latest_by_symbol:
+                latest_by_symbol[key] = snap
+        return list(latest_by_symbol.values())
+
+    def has_watchlist_ma60_scan_for_date(self, scan_date: str, *, min_scanned_at_iso: str | None = None) -> bool:
+        params: dict[str, str] = {"select": "id", "scan_date": f"eq.{scan_date}", "limit": "1"}
+        if min_scanned_at_iso:
+            params["scanned_at"] = f"gte.{min_scanned_at_iso}"
+        rows = self._request("GET", "watchlist_ma60_snapshots", params=params)
         return isinstance(rows, list) and len(rows) > 0
 
     # --- Runs, Decisions & Orders ---

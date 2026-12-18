@@ -75,6 +75,41 @@ class WatchlistItem(BaseModel):
     enabled: bool = True
 
 
+class WatchlistMa60Status(str, Enum):
+    ABOVE = "ABOVE"      # >= 0% (상회 · 진입 가능)
+    NEAR = "NEAR"        # -3% <= gap < 0% (근접 · 교체 대기)
+    BELOW = "BELOW"      # < -3% (하단 · 관망)
+    UNKNOWN = "UNKNOWN"  # 미스캔 또는 60일 데이터 부족
+
+
+class WatchlistMa60Snapshot(BaseModel):
+    id: int | None = None
+    scan_date: str
+    market: Market
+    symbol: str
+    exchange: str = "KRX"
+    name: str = ""
+    latest_bar_date: str = ""
+    close_price: float = 0.0
+    ma60: float | None = None
+    ma60_gap_pct: float | None = None
+    ma60_status: WatchlistMa60Status = WatchlistMa60Status.UNKNOWN
+    atr_14: float | None = None
+    return_5d_pct: float | None = None
+    scanned_at: str = Field(default_factory=utc_now_iso)
+
+
+def classify_ma60_gap(close_price: float, ma60: float | None) -> tuple[float | None, WatchlistMa60Status]:
+    if close_price <= 0 or ma60 is None or ma60 <= 0:
+        return None, WatchlistMa60Status.UNKNOWN
+    gap_pct = round((close_price / ma60 - 1.0) * 100.0, 2)
+    if gap_pct >= 0.0:
+        return gap_pct, WatchlistMa60Status.ABOVE
+    if gap_pct >= -3.0:
+        return gap_pct, WatchlistMa60Status.NEAR
+    return gap_pct, WatchlistMa60Status.BELOW
+
+
 class Quote(BaseModel):
     market: Market
     symbol: str

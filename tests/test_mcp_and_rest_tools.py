@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 
 import pytest
@@ -9,7 +10,7 @@ from kis_ai_trader.config import Settings
 from kis_ai_trader.dashboard.app import create_app
 from kis_ai_trader.db import aggregate_daily_equity
 from kis_ai_trader.mcp_server import create_mcp_server
-from kis_ai_trader.models import RiskConfig
+from kis_ai_trader.models import RiskConfig, WatchlistMa60Status, classify_ma60_gap
 from tests.fakes import build_test_service
 
 
@@ -531,3 +532,82 @@ def test_order_execution_sync_with_modified_market_order_and_manual_edit() -> No
         assert r_patch.status_code == 200
         assert r_patch.json()["order"]["amount"] == 145_400.0
         assert r_patch.json()["order"]["message"] == "수동 확인 완료"
+
+
+def test_watchlist_ma60_scanner_schedule_sorting_and_select_only_read() -> None:
+    # Threshold boundary checks: >=0 ABOVE, [-3, 0) NEAR, <-3 BELOW
+    assert classify_ma60_gap(10000, 10000) == (0.0, WatchlistMa60Status.ABOVE)
+    assert classify_ma60_gap(10500, 10000) == (5.0, WatchlistMa60Status.ABOVE)
+    assert classify_ma60_gap(9850, 10000) == (-1.5, WatchlistMa60Status.NEAR)
+    assert classify_ma60_gap(9700, 10000) == (-3.0, WatchlistMa60Status.NEAR)
+    assert classify_ma60_gap(9690, 10000) == (-3.1, WatchlistMa60Status.BELOW)
+    assert classify_ma60_gap(10000, None) == (None, WatchlistMa60Status.UNKNOWN)
+
+    cfg = _settings(dry_run=True)
+    service = build_test_service(cfg, risk_config=RiskConfig(allow_off_hours_execution=True))
+    app = create_app(settings=cfg, service=service)
+    kst = timezone(timedelta(hours=9))
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # Ensure portfolio snapshot exists (contains held KR:005930)
+        assert client.get("/api/overview").status_code == 200
+
+        # Track broker daily OHLCV calls
+        ohlcv_calls = 0
+        orig_get_ohlcv = service.broker.get_daily_ohlcv
+
+        def tracked_ohlcv(*args, **kwargs):
+            nonlocal ohlcv_calls
+            ohlcv_calls += 1
+            return orig_get_ohlcv(*args, **kwargs)
+
+        service.broker.get_daily_ohlcv = tracked_ohlcv  # type: ignore[method-assign]
+
+        # 1) GET /api/watchlist must NOT call live KIS OHLCV API
+        wl0 = client.get("/api/watchlist").json()
+        assert ohlcv_calls == 0
+        assert wl0["last_scanned_at"] is None
+        assert wl0["summary"]["held_count"] == 1
+
+        # 2) Scheduled scan before 15:40 KST on weekday skips with 0 KIS calls
+        res_early = service.scan_watchlist_ma60(force=False, now=datetime(2026, 12, 18, 15, 30, tzinfo=kst))
+        assert res_early["scanned"] is False
+        assert res_early["reason"] == "outside_scan_window"
+        assert ohlcv_calls == 0
+
+        # 3) Scheduled scan on Saturday skips with 0 KIS calls
+        res_weekend = service.scan_watchlist_ma60(force=False, now=datetime(2026, 12, 19, 16, 0, tzinfo=kst))
+        assert res_weekend["scanned"] is False
+        assert res_weekend["reason"] == "outside_scan_window"
+        assert ohlcv_calls == 0
+
+        # 4) Scheduled scan on weekday 15:45 KST runs once
+        res_run = service.scan_watchlist_ma60(force=False, now=datetime(2026, 12, 18, 15, 45, tzinfo=kst))
+        assert res_run["scanned"] is True
+        assert res_run["scanned_count"] == len(wl0["items"])
+        calls_after_first = ohlcv_calls
+        assert calls_after_first == len(wl0["items"])
+
+        # 5) Re-running scheduled scan same weekday 15:55 KST skips (once per day)
+        res_dup = service.scan_watchlist_ma60(force=False, now=datetime(2026, 12, 18, 15, 55, tzinfo=kst))
+        assert res_dup["scanned"] is False
+        assert res_dup["reason"] == "already_scanned_today"
+        assert ohlcv_calls == calls_after_first
+
+        # 6) GET /api/watchlist reads only saved snapshot (0 new KIS calls), sorted by ma60_gap_pct DESC
+        wl1 = client.get("/api/watchlist").json()
+        assert ohlcv_calls == calls_after_first
+        assert wl1["last_scan_date"] == "2026-12-18"
+        gaps = [i["ma60_gap_pct"] for i in wl1["items"] if i["ma60_gap_pct"] is not None]
+        assert gaps == sorted(gaps, reverse=True)
+        samsung = next(i for i in wl1["items"] if i["symbol"] == "005930")
+        assert samsung["is_held"] is True
+        assert samsung["close_price"] > 0 and samsung["ma60"] > 0
+        assert samsung["atr_14"] is not None and samsung["return_5d_pct"] is not None
+
+        # 7) Existing watchlist CRUD (add / toggle / delete) still works cleanly
+        r_add = client.post("/api/watchlist", json={"market": "KR", "symbol": "445290", "exchange": "KRX", "name": "KODEX 로봇액티브"})
+        assert r_add.status_code == 200
+        new_id = r_add.json()["item"]["id"]
+        assert client.patch(f"/api/watchlist/{new_id}", json={"enabled": False}).status_code == 200
+        assert client.delete(f"/api/watchlist/{new_id}").status_code == 200
