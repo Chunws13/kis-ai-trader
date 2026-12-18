@@ -400,7 +400,7 @@ class FakeDatabase:
             })
             return snap_id
 
-    def count_orders_since(self, since_iso: str, statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN")) -> int:
+    def count_orders_since(self, since_iso: str, statuses: tuple[str, ...] = ("SUBMITTED", "FILLED", "PARTIAL", "DRY_RUN")) -> int:
         with self._lock:
             return sum(1 for o in self._orders if o["created_at"] >= since_iso and o["status"] in statuses)
 
@@ -409,7 +409,7 @@ class FakeDatabase:
         market: Market,
         symbol: str,
         within_minutes: int,
-        statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN"),
+        statuses: tuple[str, ...] = ("SUBMITTED", "FILLED", "PARTIAL", "DRY_RUN"),
     ) -> bool:
         if within_minutes <= 0:
             return False
@@ -453,6 +453,55 @@ class FakeDatabase:
         with self._lock:
             return [dict(o) for o in reversed(self._orders[-limit:])]
 
+    def get_order_by_id(self, order_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            for o in self._orders:
+                if o["id"] == order_id:
+                    return dict(o)
+            return None
+
+    def update_order(
+        self,
+        order_id: int,
+        *,
+        order_type: str | None = None,
+        quantity: int | None = None,
+        price: float | None = None,
+        amount: float | None = None,
+        status: str | None = None,
+        kis_order_no: str | None = None,
+        message: str | None = None,
+        raw_response: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            for o in self._orders:
+                if o["id"] == order_id:
+                    if order_type is not None:
+                        o["order_type"] = order_type.strip().upper()
+                    if quantity is not None:
+                        o["quantity"] = int(quantity)
+                    if price is not None:
+                        o["price"] = float(price)
+                    if amount is not None:
+                        o["amount"] = round(float(amount), 2)
+                    if status is not None:
+                        o["status"] = status.strip().upper()
+                    if kis_order_no is not None:
+                        o["kis_order_no"] = kis_order_no.strip()
+                    if message is not None:
+                        o["message"] = message
+                    if raw_response is not None:
+                        o["raw_response"] = raw_response
+                    return dict(o)
+            return None
+
+    def update_decision_execution_status(self, decision_id: int, execution_status: str) -> None:
+        with self._lock:
+            for d in self._decisions:
+                if d["id"] == decision_id:
+                    d["execution_status"] = execution_status.strip().upper()
+                    return
+
 
 class FakeBroker:
     """Minimal broker double for offline unit tests."""
@@ -470,6 +519,11 @@ class FakeBroker:
         self.settings = settings
         self.kr_cash = 10_000_000.0
         self.us_cash = 10_000.0
+        self.mock_executions: list[dict[str, Any]] = []
+
+    def get_order_executions(self, *, markets: list[Market] | None = None, days: int = 7) -> list[dict[str, Any]]:
+        targets = {m.value for m in (markets or [Market.KR, Market.US])}
+        return [dict(r) for r in self.mock_executions if r.get("market") in targets]
 
     def get_quote(self, market: Market, symbol: str, exchange: str = "") -> Quote:
         name, price, ex = self._PRICES.get(

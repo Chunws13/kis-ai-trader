@@ -262,6 +262,19 @@ def create_mcp_server(
         return service.get_recent_trades_and_decisions(limit=limit)
 
     @mcp.tool(
+        name="sync_order_executions",
+        description=(
+            "한국투자증권 실제 주문·체결 내역(국내 TTTC0081R, 미국 TTTS3035R)을 조회해 "
+            "Supabase 주문/체결 DB를 최신 상태로 동기화합니다. "
+            "사용자가 MTS/HTS에서 미체결 지정가 주문을 시장가로 정정하거나 취소한 경우에도 원주문번호를 추적해 "
+            "실제 주문유형(MARKET/LIMIT), 체결평균단가, 체결금액, 상태(FILLED/PARTIAL/CANCELED)를 자동 반영합니다."
+        ),
+        annotations=mutate_safe,
+    )
+    def sync_order_executions(days: int = 7, market: str = "ALL") -> dict[str, Any]:
+        return service.sync_order_executions(days=days, market=market)
+
+    @mcp.tool(
         name="set_kill_switch",
         description="긴급 매매 중지(Kill Switch)를 켜거나(active=True) 해제(active=False)합니다.",
         annotations=mutate_safe,

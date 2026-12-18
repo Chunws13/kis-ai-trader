@@ -35,6 +35,9 @@ class TradeAction(str, Enum):
 class OrderStatus(str, Enum):
     DRY_RUN = "DRY_RUN"
     SUBMITTED = "SUBMITTED"
+    PARTIAL = "PARTIAL"
+    FILLED = "FILLED"
+    CANCELED = "CANCELED"
     REJECTED = "REJECTED"
     FAILED = "FAILED"
     SKIPPED = "SKIPPED"

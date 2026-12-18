@@ -17,6 +17,7 @@ from kis_ai_trader.kis.utils import (
     safe_float,
     safe_int,
 )
+from kis_ai_trader.market.hours import KST
 from kis_ai_trader.models import (
     Market,
     MarketAccount,
@@ -71,6 +72,13 @@ class BrokerClient(Protocol):
     ) -> OrderExecutionResult: ...
 
     def check_connection(self) -> dict[str, Any]: ...
+
+    def get_order_executions(
+        self,
+        *,
+        markets: list[Market] | None = None,
+        days: int = 7,
+    ) -> list[dict[str, Any]]: ...
 
 
 class _RateLimiter:
@@ -714,3 +722,172 @@ class KisClient:
             "us_cash": summary.us.cash_available,
             "total_equity_krw": summary.total_equity_krw,
         }
+
+    # ------------------------------------------------------------------
+    # Order Execution Inquiry (KR: TTTC0081R, US: TTTS3035R)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _sanitize_order_row(row: dict[str, Any]) -> dict[str, Any]:
+        redact = {"ctac_tlno", "inqr_ip_addr"}
+        return {k: v for k, v in row.items() if k not in redact}
+
+    def get_kr_order_executions(self, days: int = 7) -> list[dict[str, Any]]:
+        clamped_days = min(max(int(days), 1), 90)
+        now_kst = datetime.now(timezone.utc).astimezone(KST)
+        end_dt = now_kst.strftime("%Y%m%d")
+        start_dt = (now_kst - timedelta(days=clamped_days)).strftime("%Y%m%d")
+        data = self._request(
+            "GET",
+            "/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
+            tr_id="TTTC0081R",
+            params={
+                "CANO": self.cano,
+                "ACNT_PRDT_CD": self.acnt_prdt_cd,
+                "INQR_STRT_DT": start_dt,
+                "INQR_END_DT": end_dt,
+                "SLL_BUY_DVSN_CD": "00",
+                "INQR_DVSN": "00",
+                "PDNO": "",
+                "CCLD_DVSN": "00",
+                "ORD_GNO_BRNO": "",
+                "ODNO": "",
+                "INQR_DVSN_3": "00",
+                "INQR_DVSN_1": "",
+                "CTX_AREA_FK100": "",
+                "CTX_AREA_NK100": "",
+                "EXCG_ID_DVSN_CD": "ALL",
+            },
+        )
+        results: list[dict[str, Any]] = []
+        for row in data.get("output1", []) or []:
+            ord_dvsn_cd = str(row.get("ord_dvsn_cd", "")).strip()
+            ord_dvsn_name = str(row.get("ord_dvsn_name", "")).strip()
+            sll_buy_cd = str(row.get("sll_buy_dvsn_cd", "")).strip()
+            sll_buy_name = str(row.get("sll_buy_dvsn_cd_name", "")).strip()
+            ord_type = "MARKET" if (ord_dvsn_cd == "01" or "시장가" in ord_dvsn_name) else "LIMIT"
+            filled_qty = safe_int(row.get("tot_ccld_qty"))
+            avg_fill_price = safe_float(row.get("avg_prvs"))
+            filled_amt = safe_float(row.get("tot_ccld_amt"), avg_fill_price * filled_qty)
+            results.append(
+                {
+                    "market": "KR",
+                    "currency": "KRW",
+                    "ord_dt": str(row.get("ord_dt", "")).strip(),
+                    "ord_tmd": str(row.get("ord_tmd", "")).strip(),
+                    "odno": str(row.get("odno", "")).strip(),
+                    "orgn_odno": str(row.get("orgn_odno", "")).strip(),
+                    "symbol": str(row.get("pdno", "")).strip(),
+                    "name": str(row.get("prdt_name", "")).strip(),
+                    "exchange": str(row.get("excg_id_dvsn_cd") or "KRX").strip(),
+                    "side": "BUY" if sll_buy_cd == "02" else "SELL",
+                    "order_type": ord_type,
+                    "ord_dvsn_cd": ord_dvsn_cd,
+                    "ord_dvsn_name": ord_dvsn_name,
+                    "sll_buy_dvsn_name": sll_buy_name,
+                    "ord_qty": safe_int(row.get("ord_qty")),
+                    "ord_price": safe_float(row.get("ord_unpr")),
+                    "filled_qty": filled_qty,
+                    "avg_fill_price": avg_fill_price,
+                    "filled_amount": filled_amt,
+                    "remaining_qty": safe_int(row.get("rmn_qty")),
+                    "canceled_qty": safe_int(row.get("cncl_cfrm_qty")),
+                    "rejected_qty": safe_int(row.get("rjct_qty")),
+                    "cncl_yn": str(row.get("cncl_yn", "")).strip().upper(),
+                    "raw": self._sanitize_order_row(row),
+                }
+            )
+        return results
+
+    def get_us_order_executions(self, days: int = 7) -> list[dict[str, Any]]:
+        clamped_days = min(max(int(days), 1), 90)
+        now_kst = datetime.now(timezone.utc).astimezone(KST)
+        end_dt = now_kst.strftime("%Y%m%d")
+        start_dt = (now_kst - timedelta(days=clamped_days)).strftime("%Y%m%d")
+        data = self._request(
+            "GET",
+            "/uapi/overseas-stock/v1/trading/inquire-ccnl",
+            tr_id="TTTS3035R",
+            params={
+                "CANO": self.cano,
+                "ACNT_PRDT_CD": self.acnt_prdt_cd,
+                "PDNO": "",
+                "ORD_STRT_DT": start_dt,
+                "ORD_END_DT": end_dt,
+                "SLL_BUY_DVSN_CD": "00",
+                "CCLD_NCCS_DVSN": "00",
+                "OVRS_EXCG_CD": "",
+                "SORT_SQN": "DS",
+                "ORD_DT": "",
+                "ORD_GNO_BRNO": "",
+                "ODNO": "",
+                "CTX_AREA_FK200": "",
+                "CTX_AREA_NK200": "",
+            },
+        )
+        results: list[dict[str, Any]] = []
+        for row in data.get("output", []) or []:
+            ord_dvsn_name = str(row.get("ord_dvsn_name") or row.get("prcs_stat_name") or "").strip()
+            sll_buy_cd = str(row.get("sll_buy_dvsn_cd", "")).strip()
+            sll_buy_name = str(row.get("sll_buy_dvsn_cd_name", "")).strip()
+            ord_type = "MARKET" if "시장가" in ord_dvsn_name else "LIMIT"
+            ord_qty = safe_int(row.get("ft_ord_qty") or row.get("ord_qty"))
+            ord_price = safe_float(row.get("ft_ord_unpr3") or row.get("ord_unpr"))
+            filled_qty = safe_int(row.get("ft_ccld_qty") or row.get("ccld_qty"))
+            avg_fill_price = safe_float(row.get("ft_ccld_unpr3") or row.get("ccld_unpr"))
+            filled_amt = safe_float(
+                row.get("ft_ccld_amt3") or row.get("ccld_amt"),
+                round(avg_fill_price * filled_qty, 2),
+            )
+            remaining_qty = safe_int(row.get("nccs_qty") or row.get("rmn_qty"))
+            rjct_qty = safe_int(row.get("rjct_qty"))
+            rvse_cncl_name = str(row.get("rvse_cncl_dvsn_name", "")).strip()
+            canceled_qty = ord_qty if ("취소" in rvse_cncl_name or "취소" in sll_buy_name) else 0
+            results.append(
+                {
+                    "market": "US",
+                    "currency": "USD",
+                    "ord_dt": str(row.get("ord_dt", "")).strip(),
+                    "ord_tmd": str(row.get("ord_tmd", "")).strip(),
+                    "odno": str(row.get("odno", "")).strip(),
+                    "orgn_odno": str(row.get("orgn_odno", "")).strip(),
+                    "symbol": str(row.get("pdno", "")).strip().upper(),
+                    "name": str(row.get("prdt_name") or row.get("pdno") or "").strip(),
+                    "exchange": normalize_exchange_for_order(Market.US, str(row.get("ovrs_excg_cd", "NASD"))),
+                    "side": "BUY" if sll_buy_cd == "02" else "SELL",
+                    "order_type": ord_type,
+                    "ord_dvsn_cd": str(row.get("ord_dvsn_cd", "")).strip(),
+                    "ord_dvsn_name": ord_dvsn_name or "지정가",
+                    "sll_buy_dvsn_name": rvse_cncl_name or sll_buy_name,
+                    "ord_qty": ord_qty,
+                    "ord_price": ord_price,
+                    "filled_qty": filled_qty,
+                    "avg_fill_price": avg_fill_price,
+                    "filled_amount": filled_amt,
+                    "remaining_qty": remaining_qty,
+                    "canceled_qty": canceled_qty,
+                    "rejected_qty": rjct_qty,
+                    "cncl_yn": "Y" if canceled_qty > 0 else "",
+                    "raw": self._sanitize_order_row(row),
+                }
+            )
+        return results
+
+    def get_order_executions(
+        self,
+        *,
+        markets: list[Market] | None = None,
+        days: int = 7,
+    ) -> list[dict[str, Any]]:
+        targets = markets or [Market.KR, Market.US]
+        rows: list[dict[str, Any]] = []
+        if Market.KR in targets:
+            try:
+                rows.extend(self.get_kr_order_executions(days=days))
+            except KisApiError as exc:
+                logger.warning("KR 주문/체결 내역 조회 실패: %s", exc)
+        if Market.US in targets:
+            try:
+                rows.extend(self.get_us_order_executions(days=days))
+            except KisApiError as exc:
+                logger.warning("US 주문/체결 내역 조회 실패: %s", exc)
+        return rows

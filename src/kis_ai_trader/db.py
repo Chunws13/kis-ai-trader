@@ -213,13 +213,28 @@ class TradingRepository(Protocol):
     def record_decision(self, run_id: int, decision: TradeDecision, risk_result: RiskCheckResult, execution_status: OrderStatus) -> int: ...
     def record_order(self, run_id: int | None, decision_id: int | None, market: Market, symbol: str, exchange: str, name: str, side: OrderSide, quantity: int, order_type: str, price: float, currency: str, mode: str, dry_run: bool, result: OrderExecutionResult) -> int: ...
     def record_portfolio_snapshot(self, summary: PortfolioSummary) -> int: ...
-    def count_orders_since(self, since_iso: str, statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN")) -> int: ...
-    def has_recent_order_for_symbol(self, market: Market, symbol: str, within_minutes: int, statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN")) -> bool: ...
+    def count_orders_since(self, since_iso: str, statuses: tuple[str, ...] = ("SUBMITTED", "FILLED", "PARTIAL", "DRY_RUN")) -> int: ...
+    def has_recent_order_for_symbol(self, market: Market, symbol: str, within_minutes: int, statuses: tuple[str, ...] = ("SUBMITTED", "FILLED", "PARTIAL", "DRY_RUN")) -> bool: ...
     def get_latest_snapshot(self) -> dict[str, Any] | None: ...
     def get_equity_history(self, limit: int = 120) -> list[dict[str, Any]]: ...
     def get_daily_equity_history(self, days: int = 90) -> list[dict[str, Any]]: ...
     def get_recent_runs(self, limit: int = 20) -> list[dict[str, Any]]: ...
     def get_recent_orders(self, limit: int = 50) -> list[dict[str, Any]]: ...
+    def get_order_by_id(self, order_id: int) -> dict[str, Any] | None: ...
+    def update_order(
+        self,
+        order_id: int,
+        *,
+        order_type: str | None = None,
+        quantity: int | None = None,
+        price: float | None = None,
+        amount: float | None = None,
+        status: str | None = None,
+        kis_order_no: str | None = None,
+        message: str | None = None,
+        raw_response: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None: ...
+    def update_decision_execution_status(self, decision_id: int, execution_status: str) -> None: ...
 
 
 class SupabaseDatabase:
@@ -789,7 +804,7 @@ class SupabaseDatabase:
     def count_orders_since(
         self,
         since_iso: str,
-        statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN"),
+        statuses: tuple[str, ...] = ("SUBMITTED", "FILLED", "PARTIAL", "DRY_RUN"),
     ) -> int:
         rows = self._request(
             "GET",
@@ -807,7 +822,7 @@ class SupabaseDatabase:
         market: Market,
         symbol: str,
         within_minutes: int,
-        statuses: tuple[str, ...] = ("SUBMITTED", "DRY_RUN"),
+        statuses: tuple[str, ...] = ("SUBMITTED", "FILLED", "PARTIAL", "DRY_RUN"),
     ) -> bool:
         if within_minutes <= 0:
             return False
@@ -906,6 +921,64 @@ class SupabaseDatabase:
     def get_recent_orders(self, limit: int = 50) -> list[dict[str, Any]]:
         rows = self._request("GET", "orders", params={"select": "*", "order": "id.desc", "limit": str(limit)}) or []
         return [{**dict(r), "dry_run": bool(r.get("dry_run", True))} for r in rows]
+
+    def get_order_by_id(self, order_id: int) -> dict[str, Any] | None:
+        rows = self._request("GET", "orders", params={"select": "*", "id": f"eq.{order_id}", "limit": "1"}) or []
+        if not isinstance(rows, list) or not rows:
+            return None
+        return {**dict(rows[0]), "dry_run": bool(rows[0].get("dry_run", True))}
+
+    def update_order(
+        self,
+        order_id: int,
+        *,
+        order_type: str | None = None,
+        quantity: int | None = None,
+        price: float | None = None,
+        amount: float | None = None,
+        status: str | None = None,
+        kis_order_no: str | None = None,
+        message: str | None = None,
+        raw_response: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        patch: dict[str, Any] = {}
+        if order_type is not None:
+            patch["order_type"] = order_type.strip().upper()
+        if quantity is not None:
+            patch["quantity"] = int(quantity)
+        if price is not None:
+            patch["price"] = float(price)
+        if amount is not None:
+            patch["amount"] = round(float(amount), 2)
+        if status is not None:
+            patch["status"] = status.strip().upper()
+        if kis_order_no is not None:
+            patch["kis_order_no"] = kis_order_no.strip()
+        if message is not None:
+            patch["message"] = message
+        if raw_response is not None:
+            patch["raw_response"] = raw_response
+        if not patch:
+            return self.get_order_by_id(order_id)
+        rows = self._request(
+            "PATCH",
+            "orders",
+            params={"id": f"eq.{order_id}"},
+            json_body=patch,
+            prefer="return=representation",
+        )
+        if not isinstance(rows, list) or not rows:
+            return None
+        return {**dict(rows[0]), "dry_run": bool(rows[0].get("dry_run", True))}
+
+    def update_decision_execution_status(self, decision_id: int, execution_status: str) -> None:
+        self._request(
+            "PATCH",
+            "ai_decisions",
+            params={"id": f"eq.{decision_id}"},
+            json_body={"execution_status": execution_status.strip().upper()},
+            prefer="return=minimal",
+        )
 
 
 def create_database(settings: Settings) -> SupabaseDatabase:

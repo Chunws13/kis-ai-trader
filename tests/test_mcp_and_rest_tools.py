@@ -44,6 +44,7 @@ async def test_mcp_server_tools_and_risk_enforcement() -> None:
         "preview_order_risk",
         "execute_trade",
         "get_recent_trades_and_decisions",
+        "sync_order_executions",
         "set_kill_switch",
     }
     assert expected.issubset(tool_names)
@@ -412,3 +413,121 @@ def test_position_targets_ai_sync_manual_override_and_dashboard_tab() -> None:
         assert res3[0]["stop_loss_price"] == 65_000.0
         assert res3[0]["target_source"] == "ai"
         assert res3[0]["has_manual_override"] is False
+
+
+def test_order_execution_sync_with_modified_market_order_and_manual_edit() -> None:
+    cfg = _settings(dry_run=False)
+    service = build_test_service(cfg, risk_config=RiskConfig(allow_off_hours_execution=True))
+    app = create_app(settings=cfg, service=service)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # AI places a LIMIT order
+        r_exec = client.post(
+            "/api/tools/execute-trade",
+            json={
+                "market": "KR",
+                "symbol": "005930",
+                "action": "BUY",
+                "quantity": 2,
+                "order_type": "LIMIT",
+                "limit_price": 72_000,
+                "confidence": 0.85,
+                "reasoning": "지정가 분할 매수",
+                "agent_name": "gemini-web-mcp",
+            },
+        )
+        assert r_exec.status_code == 200
+        exec_body = r_exec.json()
+        order_id = exec_body["order_id"]
+        orig_odno = exec_body["order"]["kis_order_no"]
+        assert exec_body["status"] == "SUBMITTED"
+
+        # Simulate user modifying the unfilled LIMIT order to a MARKET order in KIS MTS
+        service.broker.mock_executions = [
+            {
+                "market": "KR",
+                "currency": "KRW",
+                "ord_dt": "20261218",
+                "ord_tmd": "091543",
+                "odno": orig_odno,
+                "orgn_odno": "",
+                "symbol": "005930",
+                "name": "삼성전자",
+                "exchange": "KRX",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "ord_dvsn_cd": "00",
+                "ord_dvsn_name": "지정가",
+                "sll_buy_dvsn_name": "현금매수",
+                "ord_qty": 2,
+                "ord_price": 72_000.0,
+                "filled_qty": 0,
+                "avg_fill_price": 0.0,
+                "filled_amount": 0.0,
+                "remaining_qty": 0,
+                "canceled_qty": 0,
+                "rejected_qty": 0,
+                "cncl_yn": "",
+                "raw": {"odno": orig_odno},
+            },
+            {
+                "market": "KR",
+                "currency": "KRW",
+                "ord_dt": "20261218",
+                "ord_tmd": "092147",
+                "odno": "0005245800",
+                "orgn_odno": orig_odno,
+                "symbol": "005930",
+                "name": "삼성전자",
+                "exchange": "KRX",
+                "side": "BUY",
+                "order_type": "MARKET",
+                "ord_dvsn_cd": "01",
+                "ord_dvsn_name": "시장가",
+                "sll_buy_dvsn_name": "매수정정*",
+                "ord_qty": 2,
+                "ord_price": 0.0,
+                "filled_qty": 2,
+                "avg_fill_price": 72_600.0,
+                "filled_amount": 145_200.0,
+                "remaining_qty": 0,
+                "canceled_qty": 0,
+                "rejected_qty": 0,
+                "cncl_yn": "",
+                "raw": {"odno": "0005245800", "orgn_odno": orig_odno},
+            },
+        ]
+
+        # Sync via REST tool / dashboard endpoint
+        r_sync = client.post("/api/orders/sync?days=7")
+        assert r_sync.status_code == 200
+        assert r_sync.json()["updated_count"] == 1
+
+        orders = client.get("/api/orders").json()["items"]
+        synced = next(o for o in orders if o["id"] == order_id)
+        assert synced["order_type"] == "MARKET"
+        assert synced["status"] == "FILLED"
+        assert synced["price"] == 72_600.0
+        assert synced["amount"] == 145_200.0
+        assert synced["kis_order_no"] == "0005245800"
+        assert "정정(시장가)" in synced["message"]
+
+        # Linked decision execution_status is also updated to FILLED
+        runs = client.get("/api/runs").json()["items"]
+        assert runs[0]["decisions"][0]["execution_status"] == "FILLED"
+
+        # Daily order count still counts FILLED orders
+        ov = client.get("/api/overview").json()
+        assert ov["risk"]["today_orders"] == 1
+
+        # Re-syncing is idempotent
+        assert client.post("/api/orders/sync?days=7").json()["updated_count"] == 0
+
+        # Manual order edit via PATCH /api/orders/{id}
+        r_patch = client.patch(
+            f"/api/orders/{order_id}",
+            json={"order_type": "MARKET", "quantity": 2, "price": 72_700, "status": "FILLED", "message": "수동 확인 완료"},
+        )
+        assert r_patch.status_code == 200
+        assert r_patch.json()["order"]["amount"] == 145_400.0
+        assert r_patch.json()["order"]["message"] == "수동 확인 완료"

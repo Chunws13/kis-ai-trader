@@ -730,7 +730,35 @@
     </section>
 
     <section id="tab-orders" class="tab-panel card">
-      <div class="section-title"><span>주문 및 리스크 검증 이력</span></div>
+      <div class="section-title">
+        <span>주문 및 리스크 검증 이력</span>
+        <button class="primary btn-sm" id="btn-sync-orders" type="button" onclick="syncOrdersFromKis()">한투 체결 동기화</button>
+      </div>
+      <form id="order-edit-form" class="cf-form" onsubmit="saveOrderEdit(event)" style="display:none;">
+        <div class="cf-check-row" style="padding-top:0; padding-bottom:4px;">
+          <strong id="oe-title" style="color:var(--text);">주문 내역 수정</strong>
+          <button type="button" class="btn-sm" onclick="closeOrderEditor()">닫기</button>
+        </div>
+        <input id="oe-id" type="hidden" />
+        <select id="oe-type" aria-label="주문 유형">
+          <option value="LIMIT">지정가 (LIMIT)</option>
+          <option value="MARKET">시장가 (MARKET)</option>
+        </select>
+        <select id="oe-status" aria-label="주문 상태">
+          <option value="FILLED">체결완료 (FILLED)</option>
+          <option value="PARTIAL">부분체결 (PARTIAL)</option>
+          <option value="SUBMITTED">접수대기 (SUBMITTED)</option>
+          <option value="CANCELED">취소 (CANCELED)</option>
+          <option value="DRY_RUN">모의기록 (DRY_RUN)</option>
+          <option value="REJECTED">거절 (REJECTED)</option>
+          <option value="FAILED">실패 (FAILED)</option>
+        </select>
+        <input id="oe-qty" type="number" inputmode="numeric" step="1" min="1" placeholder="수량" required />
+        <input id="oe-price" type="number" inputmode="decimal" step="any" min="0" placeholder="체결/주문가" required />
+        <input id="oe-odno" placeholder="한투 주문번호" autocomplete="off" />
+        <button class="primary" type="submit">수정 저장</button>
+        <input id="oe-msg" placeholder="메모 / 체결 메시지" autocomplete="off" style="grid-column: 1 / -1;" />
+      </form>
       <div class="table-wrap">
         <table class="mobile-cards">
           <thead>
@@ -739,12 +767,14 @@
               <th>시장</th>
               <th>종목</th>
               <th>구분</th>
+              <th>유형</th>
               <th class="num">수량</th>
-              <th class="num">주문가</th>
-              <th class="num">주문금액</th>
+              <th class="num">체결/주문가</th>
+              <th class="num">금액</th>
               <th>상태</th>
               <th>주문번호</th>
               <th>메시지</th>
+              <th>작업</th>
             </tr>
           </thead>
           <tbody id="orders-body"></tbody>
@@ -1553,23 +1583,40 @@
     function renderOrders(orders) {
       const body = document.getElementById("orders-body");
       if (!orders.length) {
-        body.innerHTML = `<tr class="empty-row"><td colspan="10" class="empty">아직 주문 내역이 없습니다.</td></tr>`;
+        body.innerHTML = `<tr class="empty-row"><td colspan="12" class="empty">아직 주문 내역이 없습니다.</td></tr>`;
         return;
       }
+      const statusMap = {
+        FILLED: ["green", "체결완료"],
+        PARTIAL: ["blue", "부분체결"],
+        SUBMITTED: ["blue", "접수대기"],
+        DRY_RUN: ["amber", "DRY-RUN"],
+        CANCELED: ["", "취소"],
+        REJECTED: ["red", "거절"],
+        FAILED: ["red", "실패"],
+      };
       body.innerHTML = orders.map(o => {
-        const stCls = o.status === "SUBMITTED" ? "green" : (o.status === "DRY_RUN" ? "amber" : "red");
+        const [stCls, stLabel] = statusMap[o.status] || ["red", o.status];
+        const typeLabel = o.order_type === "MARKET" ? "시장가" : "지정가";
+        const typeCls = o.order_type === "MARKET" ? "purple" : "";
         return `
           <tr>
             <td data-label="시각">${fmtTime(o.created_at)}</td>
             <td data-label="시장"><span class="pill ${o.market === 'KR' ? 'blue' : 'purple'}">${esc(o.market)}</span></td>
             <td data-label="종목"><span><strong>${esc(o.symbol)}</strong> <span style="color:var(--muted)">${esc(o.name)}</span></span></td>
             <td data-label="구분"><span class="action-badge action-${esc(o.side)}">${esc(o.side)}</span></td>
+            <td data-label="유형"><span class="pill ${typeCls}">${typeLabel}</span></td>
             <td data-label="수량" class="num">${o.quantity}</td>
-            <td data-label="주문가" class="num">${fmtPrice(o.price, o.currency)}</td>
-            <td data-label="주문금액" class="num">${fmtPrice(o.amount, o.currency)}</td>
-            <td data-label="상태"><span class="pill ${stCls}">${esc(o.status)}</span></td>
+            <td data-label="체결/주문가" class="num">${fmtPrice(o.price, o.currency)}</td>
+            <td data-label="금액" class="num">${fmtPrice(o.amount, o.currency)}</td>
+            <td data-label="상태"><span class="pill ${stCls}">${esc(stLabel)}</span></td>
             <td data-label="주문번호" class="td-mono">${esc(o.kis_order_no || "-")}</td>
             <td data-label="메시지" class="td-msg cell-stack">${esc(o.message)}</td>
+            <td data-label="작업" class="cell-actions">
+              <div class="wl-actions" style="grid-template-columns:1fr;">
+                <button class="btn-sm" onclick="openOrderEditor(${o.id})">수정</button>
+              </div>
+            </td>
           </tr>`;
       }).join("");
     }
@@ -1598,10 +1645,68 @@
 
     async function refreshPortfolio() {
       try {
-        await api("/api/refresh-portfolio", { method: "POST" });
-        toast("계좌 잔고 스냅샷을 갱신했습니다.");
+        const res = await api("/api/refresh-portfolio", { method: "POST" });
+        const synced = Number(res.synced_orders || 0);
+        toast(synced > 0
+          ? `계좌 잔고 갱신 및 한투 체결 내역 ${synced}건을 자동 동기화했습니다.`
+          : "계좌 잔고 스냅샷을 갱신했습니다.");
         await loadAll();
       } catch (e) { toast("잔고 갱신 실패: " + e.message, true); }
+    }
+
+    async function syncOrdersFromKis() {
+      const btn = document.getElementById("btn-sync-orders");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api("/api/orders/sync?days=7", { method: "POST" });
+        toast(res.updated_count > 0
+          ? `한투 실제 체결 내역 ${res.updated_count}건을 반영했습니다. (조회 ${res.kis_records_fetched}건)`
+          : `이미 최신 상태입니다. (한투 조회 ${res.kis_records_fetched}건)`);
+        await loadAll();
+      } catch (e) {
+        toast("체결 동기화 실패: " + e.message, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function openOrderEditor(id) {
+      const o = (state.orders || []).find(item => item.id === id);
+      if (!o) return;
+      document.getElementById("oe-id").value = o.id;
+      document.getElementById("oe-title").textContent = `주문 #${o.id} · ${o.name || o.symbol} (${o.symbol})`;
+      document.getElementById("oe-type").value = o.order_type === "MARKET" ? "MARKET" : "LIMIT";
+      document.getElementById("oe-status").value = o.status || "SUBMITTED";
+      document.getElementById("oe-qty").value = o.quantity;
+      document.getElementById("oe-price").value = o.price;
+      document.getElementById("oe-odno").value = o.kis_order_no || "";
+      document.getElementById("oe-msg").value = o.message || "";
+      const form = document.getElementById("order-edit-form");
+      form.style.display = "grid";
+      form.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    function closeOrderEditor() {
+      document.getElementById("order-edit-form").style.display = "none";
+    }
+
+    async function saveOrderEdit(e) {
+      e.preventDefault();
+      const id = Number(document.getElementById("oe-id").value);
+      const payload = {
+        order_type: document.getElementById("oe-type").value,
+        status: document.getElementById("oe-status").value,
+        quantity: Number(document.getElementById("oe-qty").value),
+        price: Number(document.getElementById("oe-price").value),
+        kis_order_no: document.getElementById("oe-odno").value.trim(),
+        message: document.getElementById("oe-msg").value.trim(),
+      };
+      try {
+        await api(`/api/orders/${id}`, { method: "PATCH", body: JSON.stringify(payload) });
+        toast(`주문 #${id} 내역을 수정했습니다.`);
+        closeOrderEditor();
+        await loadAll();
+      } catch (err) { toast("주문 수정 실패: " + err.message, true); }
     }
 
     async function toggleKillSwitch() {

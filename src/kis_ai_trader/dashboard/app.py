@@ -56,6 +56,15 @@ class CashFlowCreateRequest(BaseModel):
     note: str = Field(default="", max_length=200)
 
 
+class OrderUpdateRequest(BaseModel):
+    order_type: Literal["LIMIT", "MARKET"] | None = None
+    quantity: int | None = Field(default=None, ge=1)
+    price: float | None = Field(default=None, ge=0)
+    status: str | None = None
+    kis_order_no: str | None = None
+    message: str | None = Field(default=None, max_length=400)
+
+
 def _detect_unrecorded_cash_flow(
     snapshots: list[dict[str, Any]],
     recent_orders: list[dict[str, Any]],
@@ -348,6 +357,28 @@ def create_app(
     def get_orders(limit: int = 50) -> dict[str, Any]:
         return {"items": tool_service.db.get_recent_orders(limit=min(max(limit, 1), 200))}
 
+    @app.post("/api/orders/sync", tags=["Dashboard"])
+    async def sync_orders(days: int = 7, market: str = "ALL") -> dict[str, Any]:
+        try:
+            return await run_in_threadpool(tool_service.sync_order_executions, days=days, market=market)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.patch("/api/orders/{order_id}", tags=["Dashboard"])
+    def patch_order(order_id: int, payload: OrderUpdateRequest) -> dict[str, Any]:
+        try:
+            return tool_service.update_order_record(
+                order_id,
+                order_type=payload.order_type,
+                quantity=payload.quantity,
+                price=payload.price,
+                status=payload.status,
+                kis_order_no=payload.kis_order_no,
+                message=payload.message,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/watchlist", tags=["Dashboard"])
     def get_watchlist() -> dict[str, Any]:
         return {"items": [w.model_dump() for w in tool_service.db.list_watchlist()]}
@@ -450,7 +481,19 @@ def create_app(
     async def refresh_portfolio() -> dict[str, Any]:
         try:
             summary = await run_in_threadpool(tool_service.refresh_portfolio_snapshot)
-            return {"ok": True, "portfolio": summary.model_dump()}
+            synced_orders = 0
+            recent_orders = tool_service.db.get_recent_orders(limit=30)
+            has_pending = any(
+                not o.get("dry_run") and o.get("status") in {"SUBMITTED", "PARTIAL"} and o.get("kis_order_no")
+                for o in recent_orders
+            )
+            if has_pending:
+                try:
+                    sync_res = await run_in_threadpool(tool_service.sync_order_executions, days=7)
+                    synced_orders = int(sync_res.get("updated_count", 0))
+                except Exception as exc:
+                    logger.warning("Auto order sync during portfolio refresh failed: %s", exc)
+            return {"ok": True, "portfolio": summary.model_dump(), "synced_orders": synced_orders}
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -596,6 +639,13 @@ def create_app(
     @app.get("/api/tools/history", tags=["AI Agent Tools"])
     def tool_history(limit: int = 20) -> dict[str, Any]:
         return tool_service.get_recent_trades_and_decisions(limit=limit)
+
+    @app.post("/api/tools/sync-orders", tags=["AI Agent Tools"])
+    async def tool_sync_orders(days: int = 7, market: str = "ALL") -> dict[str, Any]:
+        try:
+            return await run_in_threadpool(tool_service.sync_order_executions, days=days, market=market)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     app.mount("/", mcp_http_app)
     return app

@@ -3,13 +3,14 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from kis_ai_trader.config import Settings
 from kis_ai_trader.db import TradingRepository, create_database, position_target_key
 from kis_ai_trader.kis.client import BrokerClient, KisClient
 from kis_ai_trader.kis.utils import normalize_exchange_for_order
-from kis_ai_trader.market.hours import get_all_market_statuses
+from kis_ai_trader.market.hours import KST, get_all_market_statuses
 from kis_ai_trader.market.indicators import compute_technical_summary
 from kis_ai_trader.market.news import NewsFetcher
 from kis_ai_trader.models import (
@@ -671,6 +672,234 @@ class TradingToolService:
             "runs": self.db.get_recent_runs(limit=n),
             "orders": self.db.get_recent_orders(limit=n),
         }
+
+    @staticmethod
+    def _norm_odno(value: Any) -> str:
+        s = str(value or "").strip()
+        if not s:
+            return ""
+        return s.lstrip("0") or "0"
+
+    def sync_order_executions(self, *, days: int = 7, market: str = "ALL") -> dict[str, Any]:
+        """Synchronize DB orders with live KIS execution history (including modified/canceled chains)."""
+        clamped_days = min(max(int(days), 1), 90)
+        filt = market.strip().upper()
+        markets = [Market(filt)] if filt in {"KR", "US"} else [Market.KR, Market.US]
+
+        kis_rows = self.broker.get_order_executions(markets=markets, days=clamped_days)
+
+        # Group KIS rows into root->child modification chains per (market, ord_dt)
+        by_bucket: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in kis_rows:
+            bucket = (str(row.get("market", "")), str(row.get("ord_dt", "")))
+            by_bucket.setdefault(bucket, []).append(row)
+
+        chain_by_dated_key: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+        chain_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+
+        for (mkt_str, ord_dt), bucket_rows in by_bucket.items():
+            parent_of: dict[str, str] = {}
+            for row in bucket_rows:
+                odno_k = self._norm_odno(row.get("odno"))
+                orgn_k = self._norm_odno(row.get("orgn_odno"))
+                if odno_k and orgn_k and orgn_k != odno_k:
+                    parent_of[odno_k] = orgn_k
+
+            def find_root(k: str) -> str:
+                cur = k
+                seen: set[str] = set()
+                while cur in parent_of and cur not in seen:
+                    seen.add(cur)
+                    cur = parent_of[cur]
+                return cur
+
+            chains: dict[str, list[dict[str, Any]]] = {}
+            for row in bucket_rows:
+                odno_k = self._norm_odno(row.get("odno"))
+                if not odno_k:
+                    continue
+                root_k = find_root(odno_k)
+                chains.setdefault(root_k, []).append(row)
+
+            for chain in chains.values():
+                chain.sort(key=lambda r: (str(r.get("ord_dt", "")), str(r.get("ord_tmd", "")), str(r.get("odno", ""))))
+                for r in chain:
+                    sym = str(r.get("symbol", "")).upper()
+                    for raw_no in (r.get("odno"), r.get("orgn_odno")):
+                        nk = self._norm_odno(raw_no)
+                        if nk:
+                            chain_by_dated_key[(mkt_str, ord_dt, sym, nk)] = chain
+                            chain_by_key[(mkt_str, sym, nk)] = chain
+
+        db_orders = self.db.get_recent_orders(limit=100)
+        updated_items: list[dict[str, Any]] = []
+        checked = 0
+
+        for order in db_orders:
+            if order.get("dry_run") or order.get("status") in {"DRY_RUN", "REJECTED", "FAILED", "SKIPPED"}:
+                continue
+            mkt_str = str(order.get("market", "")).upper()
+            if filt in {"KR", "US"} and mkt_str != filt:
+                continue
+            odno_k = self._norm_odno(order.get("kis_order_no"))
+            if not odno_k:
+                continue
+            checked += 1
+
+            sym = str(order.get("symbol", "")).upper()
+            created_str = str(order.get("created_at") or "").strip()
+            ord_dt_kst = ""
+            if created_str:
+                try:
+                    iso = created_str[:-1] + "+00:00" if created_str.endswith("Z") else created_str
+                    dt = datetime.fromisoformat(iso)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    ord_dt_kst = dt.astimezone(KST).strftime("%Y%m%d")
+                except ValueError:
+                    pass
+
+            chain = (
+                chain_by_dated_key.get((mkt_str, ord_dt_kst, sym, odno_k))
+                or chain_by_key.get((mkt_str, sym, odno_k))
+            )
+            if not chain:
+                continue
+
+            root_row = chain[0]
+            latest_row = chain[-1]
+            was_modified = len(chain) > 1
+            total_filled_qty = sum(int(r.get("filled_qty") or 0) for r in chain)
+            total_filled_amt = sum(float(r.get("filled_amount") or 0.0) for r in chain)
+            total_canceled_qty = sum(int(r.get("canceled_qty") or 0) for r in chain)
+            has_cancel_flag = any(
+                r.get("cncl_yn") == "Y" or "취소" in str(r.get("sll_buy_dvsn_name") or "")
+                for r in chain
+            )
+            remaining_qty = int(latest_row.get("remaining_qty") or 0)
+            ord_qty = int(latest_row.get("ord_qty") or 0) or int(order.get("quantity") or 0)
+            new_order_type = str(latest_row.get("order_type") or order.get("order_type") or "LIMIT").upper()
+            new_odno = str(latest_row.get("odno") or order.get("kis_order_no") or "").strip()
+            currency = str(order.get("currency") or ("USD" if mkt_str == "US" else "KRW")).upper()
+
+            if total_filled_qty > 0:
+                avg_price = round(total_filled_amt / total_filled_qty, 2 if currency == "USD" else 0)
+                new_qty = total_filled_qty if remaining_qty == 0 else ord_qty
+                new_price = avg_price
+                new_amount = round(total_filled_amt, 2)
+                new_status = OrderStatus.PARTIAL.value if remaining_qty > 0 else OrderStatus.FILLED.value
+            else:
+                new_qty = ord_qty
+                new_price = float(latest_row.get("ord_price") or order.get("price") or 0.0)
+                new_amount = round(new_price * new_qty, 2)
+                if total_canceled_qty > 0 or has_cancel_flag:
+                    new_status = OrderStatus.CANCELED.value
+                elif int(latest_row.get("rejected_qty") or 0) > 0:
+                    new_status = OrderStatus.REJECTED.value
+                else:
+                    new_status = OrderStatus.SUBMITTED.value
+
+            price_str = f"${new_price:,.2f}" if currency == "USD" else f"{round(new_price):,}원"
+            type_label = "시장가" if new_order_type == "MARKET" else "지정가"
+            prefix = f"정정({type_label})" if was_modified else type_label
+            root_odno = str(root_row.get("odno") or "").strip()
+            chain_suffix = f" (원주문 {root_odno} → {new_odno})" if (was_modified and root_odno and root_odno != new_odno) else ""
+
+            if new_status == OrderStatus.FILLED.value:
+                new_msg = f"한투 체결 동기화: {prefix} {total_filled_qty}주 체결 @ {price_str}{chain_suffix}"
+            elif new_status == OrderStatus.PARTIAL.value:
+                new_msg = f"한투 체결 동기화: {prefix} {total_filled_qty}/{ord_qty}주 부분체결 @ {price_str} (잔여 {remaining_qty}주){chain_suffix}"
+            elif new_status == OrderStatus.CANCELED.value:
+                new_msg = f"한투 체결 동기화: 주문 취소 완료{chain_suffix}"
+            else:
+                new_msg = f"한투 체결 동기화: {prefix} 미체결 대기중 (잔여 {remaining_qty or ord_qty}주){chain_suffix}"
+
+            changed = (
+                str(order.get("order_type", "")).upper() != new_order_type
+                or int(order.get("quantity") or 0) != new_qty
+                or abs(float(order.get("price") or 0.0) - new_price) > 1e-6
+                or abs(float(order.get("amount") or 0.0) - new_amount) > 1e-6
+                or str(order.get("status", "")).upper() != new_status
+                or str(order.get("kis_order_no") or "").strip() != new_odno
+                or str(order.get("message") or "") != new_msg
+            )
+            if not changed:
+                continue
+
+            updated = self.db.update_order(
+                int(order["id"]),
+                order_type=new_order_type,
+                quantity=new_qty,
+                price=new_price,
+                amount=new_amount,
+                status=new_status,
+                kis_order_no=new_odno,
+                message=new_msg,
+                raw_response={"kis_sync_chain": [r.get("raw", r) for r in chain]},
+            )
+            dec_id = order.get("decision_id")
+            if dec_id is not None:
+                try:
+                    self.db.update_decision_execution_status(int(dec_id), new_status)
+                except Exception as exc:
+                    logger.warning("Failed to update decision %s status: %s", dec_id, exc)
+            if updated:
+                updated_items.append(updated)
+
+        return {
+            "ok": True,
+            "days": clamped_days,
+            "kis_records_fetched": len(kis_rows),
+            "db_orders_checked": checked,
+            "updated_count": len(updated_items),
+            "updated_orders": updated_items,
+        }
+
+    def update_order_record(
+        self,
+        order_id: int,
+        *,
+        order_type: str | None = None,
+        quantity: int | None = None,
+        price: float | None = None,
+        status: str | None = None,
+        kis_order_no: str | None = None,
+        message: str | None = None,
+    ) -> dict[str, Any]:
+        existing = self.db.get_order_by_id(order_id)
+        if existing is None:
+            raise ValueError(f"주문 ID {order_id}를 찾을 수 없습니다.")
+
+        new_qty = int(quantity) if quantity is not None else int(existing.get("quantity") or 0)
+        new_price = float(price) if price is not None else float(existing.get("price") or 0.0)
+        if new_qty <= 0 or new_price < 0:
+            raise ValueError("수량은 1 이상, 가격은 0 이상이어야 합니다.")
+
+        new_amount = round(new_price * new_qty, 2)
+        new_status = status.strip().upper() if status is not None else None
+        if new_status is not None and new_status not in {s.value for s in OrderStatus}:
+            raise ValueError(f"허용되지 않은 주문 상태입니다: {new_status}")
+
+        new_type = order_type.strip().upper() if order_type is not None else None
+        if new_type is not None and new_type not in {"LIMIT", "MARKET"}:
+            raise ValueError(f"주문 유형은 LIMIT 또는 MARKET 이어야 합니다: {new_type}")
+
+        updated = self.db.update_order(
+            order_id,
+            order_type=new_type,
+            quantity=new_qty,
+            price=new_price,
+            amount=new_amount,
+            status=new_status,
+            kis_order_no=kis_order_no,
+            message=message,
+        )
+        if updated and new_status and existing.get("decision_id") is not None:
+            try:
+                self.db.update_decision_execution_status(int(existing["decision_id"]), new_status)
+            except Exception as exc:
+                logger.warning("Failed to sync decision status for order %s: %s", order_id, exc)
+        return {"ok": True, "order": updated}
 
     def set_kill_switch(self, active: bool, reason: str = "") -> dict[str, Any]:
         self.db.set_kill_switch(active, reason)
