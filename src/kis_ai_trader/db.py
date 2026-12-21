@@ -676,11 +676,15 @@ class SupabaseDatabase:
             name=str(row.get("name") or ""),
             latest_bar_date=str(row.get("latest_bar_date") or ""),
             close_price=float(row.get("close_price") or 0.0),
+            ma20=float(row["ma20"]) if row.get("ma20") is not None else None,
             ma60=float(row["ma60"]) if row.get("ma60") is not None else None,
             ma60_gap_pct=float(row["ma60_gap_pct"]) if row.get("ma60_gap_pct") is not None else None,
             ma60_status=WatchlistMa60Status(str(row.get("ma60_status") or "UNKNOWN").upper()),
+            is_aligned=bool(row["is_aligned"]) if row.get("is_aligned") is not None else None,
             atr_14=float(row["atr_14"]) if row.get("atr_14") is not None else None,
+            return_1d_pct=float(row["return_1d_pct"]) if row.get("return_1d_pct") is not None else None,
             return_5d_pct=float(row["return_5d_pct"]) if row.get("return_5d_pct") is not None else None,
+            return_20d_pct=float(row["return_20d_pct"]) if row.get("return_20d_pct") is not None else None,
             scanned_at=str(row.get("scanned_at") or ""),
         )
 
@@ -696,11 +700,15 @@ class SupabaseDatabase:
                 "name": s.name,
                 "latest_bar_date": s.latest_bar_date,
                 "close_price": float(s.close_price),
+                "ma20": s.ma20,
                 "ma60": s.ma60,
                 "ma60_gap_pct": s.ma60_gap_pct,
                 "ma60_status": s.ma60_status.value,
+                "is_aligned": s.is_aligned,
                 "atr_14": s.atr_14,
+                "return_1d_pct": s.return_1d_pct,
                 "return_5d_pct": s.return_5d_pct,
+                "return_20d_pct": s.return_20d_pct,
                 "scanned_at": s.scanned_at or utc_now_iso(),
             }
             for s in snapshots
@@ -721,7 +729,8 @@ class SupabaseDatabase:
             params={
                 "select": (
                     "id,scan_date,market,symbol,exchange,name,latest_bar_date,"
-                    "close_price,ma60,ma60_gap_pct,ma60_status,atr_14,return_5d_pct,scanned_at"
+                    "close_price,ma20,ma60,ma60_gap_pct,ma60_status,is_aligned,"
+                    "atr_14,return_1d_pct,return_5d_pct,return_20d_pct,scanned_at"
                 ),
                 "order": "scan_date.desc,scanned_at.desc,id.desc",
                 "limit": "300",

@@ -10,7 +10,7 @@ from kis_ai_trader.config import Settings
 from kis_ai_trader.dashboard.app import create_app
 from kis_ai_trader.db import aggregate_daily_equity
 from kis_ai_trader.mcp_server import create_mcp_server
-from kis_ai_trader.models import RiskConfig, WatchlistMa60Status, classify_ma60_gap
+from kis_ai_trader.models import RiskConfig, WatchlistMa60Status, classify_ma60_gap, is_ma_aligned
 from tests.fakes import build_test_service
 
 
@@ -599,6 +599,10 @@ def test_watchlist_ma60_scanner_schedule_sorting_and_select_only_read() -> None:
     assert classify_ma60_gap(9700, 10000) == (-3.0, WatchlistMa60Status.NEAR)
     assert classify_ma60_gap(9690, 10000) == (-3.1, WatchlistMa60Status.BELOW)
     assert classify_ma60_gap(10000, None) == (None, WatchlistMa60Status.UNKNOWN)
+    assert is_ma_aligned(11000, 10500, 10000) is True
+    assert is_ma_aligned(10400, 10500, 10000) is False
+    assert is_ma_aligned(11000, 9900, 10000) is False
+    assert is_ma_aligned(11000, None, 10000) is None
 
     cfg = _settings(dry_run=True)
     service = build_test_service(cfg, risk_config=RiskConfig(allow_off_hours_execution=True))
@@ -659,8 +663,19 @@ def test_watchlist_ma60_scanner_schedule_sorting_and_select_only_read() -> None:
         assert gaps == sorted(gaps, reverse=True)
         samsung = next(i for i in wl1["items"] if i["symbol"] == "005930")
         assert samsung["is_held"] is True
-        assert samsung["close_price"] > 0 and samsung["ma60"] > 0
-        assert samsung["atr_14"] is not None and samsung["return_5d_pct"] is not None
+        assert samsung["close_price"] > 0 and samsung["ma20"] > 0 and samsung["ma60"] > 0
+        assert samsung["return_1d_pct"] is not None
+        assert samsung["return_5d_pct"] is not None
+        assert samsung["return_20d_pct"] is not None
+        assert samsung["is_aligned"] == (samsung["close_price"] > samsung["ma20"] > samsung["ma60"])
+        assert samsung["atr_14"] is not None
+        assert "aligned_count" in wl1["summary"]
+
+        # Watchlist HTML hides ATR(14) column and displays Simple Swing A columns & sort controls
+        html = client.get("/").text
+        assert "ATR14" not in html
+        assert "전일대비" in html and "MA20" in html and "20일 수익률" in html and "정배열" in html
+        assert "aligned_ret20" in html and "ret20_desc" in html
 
         # 7) Existing watchlist CRUD (add / update / toggle / delete) + REST scan tool work cleanly
         r_add = client.post("/api/watchlist", json={"market": "KR", "symbol": "445290", "exchange": "KRX", "name": "KODEX 로봇액티브"})

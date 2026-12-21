@@ -343,12 +343,23 @@
       gap: 10px; margin-bottom: 14px;
     }
     .wl-header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .wl-filter-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .wl-controls {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px 12px; margin-bottom: 12px;
+    }
+    .wl-filter-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+    .wl-sort-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .wl-sort-label { font-size: 12px; color: var(--muted); font-weight: 600; margin-right: 2px; }
     .wl-filter-btn {
       padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
       background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
     }
     .wl-filter-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .wl-sort-btn {
+      padding: 4px 10px; border-radius: 7px; font-size: 12px; font-weight: 600;
+      background: var(--bg); border: 1px solid var(--border); color: var(--muted);
+    }
+    .wl-sort-btn.active { border-color: var(--primary); color: #93c5fd; background: rgba(79,140,255,.14); }
     .wl-name-cell { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     .wl-code { color: var(--muted); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
     .wl-gap { font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -356,6 +367,8 @@
     .wl-gap.near { color: var(--amber); }
     .wl-gap.below { color: var(--red); }
     .wl-row-dim td { opacity: 0.65; }
+    .th-sort { cursor: pointer; user-select: none; }
+    .th-sort:hover { color: var(--text); }
     .cf-form {
       display: grid;
       grid-template-columns: 145px 120px 100px 1fr 1.2fr auto;
@@ -798,19 +811,28 @@
 
     <section id="tab-watchlist" class="tab-panel card">
       <div class="section-title">
-        <span>관심 종목 · MA60 추세 스캐너</span>
+        <span>관심 종목 · 단순 스윙 A (MA20/MA60 정배열) 스캐너</span>
         <div class="wl-header-right">
           <span class="section-meta" id="wl-last-scanned">마지막 스캔: 기록 없음</span>
           <button class="primary btn-sm" id="btn-scan-wl" type="button" onclick="scanWatchlistNow()">지금 스캔</button>
         </div>
       </div>
       <div class="cf-summary-grid" id="wl-summary-grid"></div>
-      <div class="wl-filter-bar" id="wl-filter-bar">
-        <button type="button" class="wl-filter-btn active" onclick="setWatchlistFilter('ALL', this)">전체</button>
-        <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('ABOVE', this)">상회 (진입 가능)</button>
-        <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('NEAR', this)">근접 (교체 대기)</button>
-        <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('BELOW', this)">하단 (관망)</button>
-        <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('HELD', this)">보유중</button>
+      <div class="wl-controls">
+        <div class="wl-filter-bar" id="wl-filter-bar">
+          <button type="button" class="wl-filter-btn active" onclick="setWatchlistFilter('ALL', this)">전체</button>
+          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('ALIGNED', this)">정배열</button>
+          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('ABOVE', this)">상회 (진입 가능)</button>
+          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('NEAR', this)">근접 (교체 대기)</button>
+          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('BELOW', this)">하단 (관망)</button>
+          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('HELD', this)">보유중</button>
+        </div>
+        <div class="wl-sort-bar" id="wl-sort-bar">
+          <span class="wl-sort-label">정렬:</span>
+          <button type="button" class="wl-sort-btn active" data-sort="gap_desc" onclick="setWatchlistSort('gap_desc')">MA60 이격률 ↓</button>
+          <button type="button" class="wl-sort-btn" data-sort="aligned_ret20" onclick="setWatchlistSort('aligned_ret20')">정배열 우선 · 20일 ↓</button>
+          <button type="button" class="wl-sort-btn" data-sort="ret20_desc" onclick="setWatchlistSort('ret20_desc')">20일 수익률 ↓</button>
+        </div>
       </div>
       <form class="wl-form" onsubmit="addWatchlist(event)">
         <select id="wl-market" onchange="syncDefaultExchange()" aria-label="시장 선택">
@@ -833,9 +855,13 @@
             <tr>
               <th>종목명 (코드)</th>
               <th>상태 구분</th>
-              <th class="num">종가 / MA60</th>
-              <th class="num">MA60 이격률 ↓</th>
-              <th class="num">참고 지표 (ATR14 · 5일)</th>
+              <th class="th-sort" id="th-wl-aligned" onclick="setWatchlistSort('aligned_ret20')" title="클릭 시 정배열 우선 · 20일 수익률 순 정렬">정배열</th>
+              <th class="num">종가</th>
+              <th class="num">전일대비</th>
+              <th class="num">MA20</th>
+              <th class="num">MA60</th>
+              <th class="num th-sort" id="th-wl-gap" onclick="setWatchlistSort('gap_desc')" title="클릭 시 MA60 이격률 내림차순 정렬">MA60 이격률 ↓</th>
+              <th class="num th-sort" id="th-wl-ret20" onclick="setWatchlistSort('ret20_desc')" title="클릭 시 20일 수익률 내림차순 정렬">20일 수익률</th>
               <th>감시</th>
               <th>작업</th>
             </tr>
@@ -963,6 +989,7 @@
     };
     let chartMode = "daily";
     let watchlistFilter = "ALL";
+    let watchlistSort = "gap_desc";
     let dismissedHintTs = null;
     let editingTargetKey = null;
     let latestLoadSeq = 0;
@@ -1732,10 +1759,56 @@
       renderWatchlist(state.watchlist, state.watchlistMeta);
     }
 
+    function setWatchlistSort(sortMode) {
+      watchlistSort = sortMode;
+      document.querySelectorAll("#wl-sort-bar .wl-sort-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.sort === sortMode);
+      });
+      const thAligned = document.getElementById("th-wl-aligned");
+      const thGap = document.getElementById("th-wl-gap");
+      const thRet20 = document.getElementById("th-wl-ret20");
+      if (thAligned) thAligned.textContent = sortMode === "aligned_ret20" ? "정배열 ↓" : "정배열";
+      if (thGap) thGap.textContent = sortMode === "gap_desc" ? "MA60 이격률 ↓" : "MA60 이격률";
+      if (thRet20) thRet20.textContent = (sortMode === "ret20_desc" || sortMode === "aligned_ret20") ? "20일 수익률 ↓" : "20일 수익률";
+      renderWatchlist(state.watchlist, state.watchlistMeta);
+    }
+
+    function sortWatchlistItems(list, sortMode) {
+      const numOrNegInf = v => (v !== null && v !== undefined && !isNaN(v)) ? Number(v) : null;
+      return [...list].sort((a, b) => {
+        if (sortMode === "ret20_desc") {
+          const av = numOrNegInf(a.return_20d_pct);
+          const bv = numOrNegInf(b.return_20d_pct);
+          if ((av === null) !== (bv === null)) return av === null ? 1 : -1;
+          if (av !== null && bv !== null && bv !== av) return bv - av;
+        } else if (sortMode === "aligned_ret20") {
+          const aRank = a.is_aligned === true ? 0 : (a.is_aligned === false ? 1 : 2);
+          const bRank = b.is_aligned === true ? 0 : (b.is_aligned === false ? 1 : 2);
+          if (aRank !== bRank) return aRank - bRank;
+          const av = numOrNegInf(a.return_20d_pct);
+          const bv = numOrNegInf(b.return_20d_pct);
+          if ((av === null) !== (bv === null)) return av === null ? 1 : -1;
+          if (av !== null && bv !== null && bv !== av) return bv - av;
+        }
+        const ag = numOrNegInf(a.ma60_gap_pct);
+        const bg = numOrNegInf(b.ma60_gap_pct);
+        if ((ag === null) !== (bg === null)) return ag === null ? 1 : -1;
+        if (ag !== null && bg !== null && bg !== ag) return bg - ag;
+        return String(a.symbol || "").localeCompare(String(b.symbol || ""));
+      });
+    }
+
+    function renderPctSpan(val) {
+      if (val === null || val === undefined || isNaN(val)) return "-";
+      const n = Number(val);
+      return `<span class="${n >= 0 ? 'pos' : 'neg'}">${n >= 0 ? '+' : ''}${n.toFixed(2)}%</span>`;
+    }
+
     function renderWatchlist(items, meta) {
       const scanMeta = meta || state.watchlistMeta || {};
       const s = scanMeta.summary || {
         total: items.length,
+        aligned_count: items.filter(i => i.is_aligned === true).length,
         above_count: items.filter(i => i.ma60_status === "ABOVE").length,
         near_count: items.filter(i => i.ma60_status === "NEAR").length,
         below_count: items.filter(i => i.ma60_status === "BELOW").length,
@@ -1749,9 +1822,9 @@
       }
 
       document.getElementById("wl-summary-grid").innerHTML = [
-        ["상회 (진입 가능, ≥0%)", `${s.above_count ?? 0}종목`, "pos"],
-        ["근접 (교체 대기, -3~0%)", `${s.near_count ?? 0}종목`, ""],
-        ["하단 (관망, <-3%)", `${s.below_count ?? 0}종목`, "neg"],
+        ["정배열 (종가>MA20>MA60)", `${s.aligned_count ?? items.filter(i => i.is_aligned === true).length}종목`, "pos"],
+        ["상회 (MA60 ≥ 0%)", `${s.above_count ?? 0}종목`, "pos"],
+        ["근접 / 하단", `${s.near_count ?? 0} / ${s.below_count ?? 0}종목`, ""],
         ["보유중 / 전체 후보", `${s.held_count ?? 0} / ${s.total ?? items.length}종목`, ""],
       ].map(([k, v, cls]) => (
         `<div class="risk-item"><div class="k">${esc(k)}</div><div class="v ${cls}">${esc(v)}</div></div>`
@@ -1759,16 +1832,18 @@
 
       const filtered = (items || []).filter(w => {
         if (watchlistFilter === "HELD") return !!w.is_held;
+        if (watchlistFilter === "ALIGNED") return w.is_aligned === true;
         if (watchlistFilter === "ABOVE" || watchlistFilter === "NEAR" || watchlistFilter === "BELOW") {
           return w.ma60_status === watchlistFilter;
         }
         return true;
       });
+      const sorted = sortWatchlistItems(filtered, watchlistSort);
 
       const body = document.getElementById("watchlist-body");
-      if (!filtered.length) {
+      if (!sorted.length) {
         const msg = items.length ? "선택한 조건에 해당하는 종목이 없습니다." : "등록된 관심 종목이 없습니다.";
-        body.innerHTML = `<tr class="empty-row"><td colspan="7" class="empty">${msg}</td></tr>`;
+        body.innerHTML = `<tr class="empty-row"><td colspan="11" class="empty">${msg}</td></tr>`;
         return;
       }
 
@@ -1779,7 +1854,7 @@
         UNKNOWN: ["", "미스캔"],
       };
 
-      body.innerHTML = filtered.map(w => {
+      body.innerHTML = sorted.map(w => {
         const cur = w.currency || (w.market === "US" ? "USD" : "KRW");
         const [stCls, stLabel] = statusBadgeMap[w.ma60_status] || ["", "미스캔"];
         const gap = w.ma60_gap_pct;
@@ -1788,19 +1863,20 @@
           ? `${Number(gap) >= 0 ? "+" : ""}${Number(gap).toFixed(2)}%`
           : "-";
 
-        const closeMa60Text = (w.close_price !== null && w.close_price !== undefined)
-          ? `${fmtPrice(w.close_price, cur)} / ${w.ma60 ? fmtPrice(w.ma60, cur) : "-"}`
-          : "-";
+        const alignedHtml = w.is_aligned === true
+          ? `<span class="pill green" title="종가 > MA20 > MA60 정배열">정배열</span>`
+          : (w.is_aligned === false
+              ? `<span class="pill" style="color:var(--muted)" title="정배열 미충족">비정배열</span>`
+              : `<span style="color:var(--muted)">-</span>`);
 
-        const refParts = [];
-        if (w.atr_14 !== null && w.atr_14 !== undefined) {
-          refParts.push(`ATR ${fmtPrice(w.atr_14, cur)}`);
-        }
-        if (w.return_5d_pct !== null && w.return_5d_pct !== undefined) {
-          const r5 = Number(w.return_5d_pct);
-          refParts.push(`5일 <span class="${r5 >= 0 ? 'pos' : 'neg'}">${r5 >= 0 ? '+' : ''}${r5.toFixed(2)}%</span>`);
-        }
-        const refHtml = refParts.length ? refParts.join(" · ") : "-";
+        const closeText = (w.close_price !== null && w.close_price !== undefined) ? fmtPrice(w.close_price, cur) : "-";
+        const ma20Text = (w.ma20 !== null && w.ma20 !== undefined) ? fmtPrice(w.ma20, cur) : "-";
+        const ma60Text = (w.ma60 !== null && w.ma60 !== undefined) ? fmtPrice(w.ma60, cur) : "-";
+        const ret1dHtml = renderPctSpan(w.return_1d_pct);
+        const ret20dHtml = renderPctSpan(w.return_20d_pct);
+        const ret5dTitle = (w.return_5d_pct !== null && w.return_5d_pct !== undefined)
+          ? `title="5일 수익률: ${Number(w.return_5d_pct) >= 0 ? '+' : ''}${Number(w.return_5d_pct).toFixed(2)}%"`
+          : "";
 
         const heldBadge = w.is_held
           ? `<span class="pill blue" title="현재 ${w.held_quantity}주 보유중">보유중 ${w.held_quantity}주</span>`
@@ -1817,9 +1893,13 @@
               </span>
             </td>
             <td data-label="상태 구분"><span class="pill ${stCls}">${esc(stLabel)}</span></td>
-            <td data-label="종가 / MA60" class="num">${closeMa60Text}</td>
+            <td data-label="정배열">${alignedHtml}</td>
+            <td data-label="종가" class="num">${closeText}</td>
+            <td data-label="전일대비" class="num">${ret1dHtml}</td>
+            <td data-label="MA20" class="num">${ma20Text}</td>
+            <td data-label="MA60" class="num">${ma60Text}</td>
             <td data-label="MA60 이격률" class="num"><span class="wl-gap ${gapCls}">${gapText}</span></td>
-            <td data-label="참고 지표" class="num">${refHtml}</td>
+            <td data-label="20일 수익률" class="num" ${ret5dTitle}>${ret20dHtml}</td>
             <td data-label="감시"><span class="pill ${w.enabled ? 'green' : ''}">${w.enabled ? '활성' : '비활성'}</span></td>
             <td data-label="작업" class="cell-actions">
               <div class="wl-actions">

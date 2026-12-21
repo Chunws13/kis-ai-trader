@@ -91,12 +91,22 @@ class WatchlistMa60Snapshot(BaseModel):
     name: str = ""
     latest_bar_date: str = ""
     close_price: float = 0.0
+    ma20: float | None = None
     ma60: float | None = None
     ma60_gap_pct: float | None = None
     ma60_status: WatchlistMa60Status = WatchlistMa60Status.UNKNOWN
+    is_aligned: bool | None = None
     atr_14: float | None = None
+    return_1d_pct: float | None = None
     return_5d_pct: float | None = None
+    return_20d_pct: float | None = None
     scanned_at: str = Field(default_factory=utc_now_iso)
+
+
+def is_ma_aligned(close_price: float, ma20: float | None, ma60: float | None) -> bool | None:
+    if close_price <= 0 or ma20 is None or ma60 is None or ma20 <= 0 or ma60 <= 0:
+        return None
+    return bool(close_price > ma20 and ma20 > ma60)
 
 
 def classify_ma60_gap(close_price: float, ma60: float | None) -> tuple[float | None, WatchlistMa60Status]:

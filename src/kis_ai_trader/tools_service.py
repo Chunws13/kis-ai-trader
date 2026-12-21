@@ -28,6 +28,7 @@ from kis_ai_trader.models import (
     WatchlistMa60Snapshot,
     WatchlistMa60Status,
     classify_ma60_gap,
+    is_ma_aligned,
     utc_now_iso,
 )
 from kis_ai_trader.risk.manager import RiskManager
@@ -330,6 +331,7 @@ class TradingToolService:
         last_scanned_at: str | None = None
         last_scan_date: str | None = None
         counts = {"ABOVE": 0, "NEAR": 0, "BELOW": 0, "UNKNOWN": 0}
+        aligned_count = 0
         held_count = 0
 
         for w in watchlist_items:
@@ -343,6 +345,12 @@ class TradingToolService:
             status = snap.ma60_status.value if snap else WatchlistMa60Status.UNKNOWN.value
             counts[status] = counts.get(status, 0) + 1
 
+            aligned = snap.is_aligned if snap else None
+            if aligned is None and snap is not None:
+                aligned = is_ma_aligned(snap.close_price, snap.ma20, snap.ma60)
+            if aligned is True:
+                aligned_count += 1
+
             if snap and snap.scanned_at:
                 if last_scanned_at is None or snap.scanned_at > last_scanned_at:
                     last_scanned_at = snap.scanned_at
@@ -355,11 +363,15 @@ class TradingToolService:
                     "is_held": is_held,
                     "held_quantity": held_qty,
                     "close_price": snap.close_price if snap else None,
+                    "ma20": snap.ma20 if snap else None,
                     "ma60": snap.ma60 if snap else None,
                     "ma60_gap_pct": snap.ma60_gap_pct if snap else None,
                     "ma60_status": status,
+                    "is_aligned": aligned,
                     "atr_14": snap.atr_14 if snap else None,
+                    "return_1d_pct": snap.return_1d_pct if snap else None,
                     "return_5d_pct": snap.return_5d_pct if snap else None,
+                    "return_20d_pct": snap.return_20d_pct if snap else None,
                     "latest_bar_date": snap.latest_bar_date if snap else "",
                     "scan_date": snap.scan_date if snap else "",
                     "scanned_at": snap.scanned_at if snap else "",
@@ -381,6 +393,7 @@ class TradingToolService:
             "last_scan_date": last_scan_date,
             "summary": {
                 "total": len(merged),
+                "aligned_count": aligned_count,
                 "above_count": counts["ABOVE"],
                 "near_count": counts["NEAR"],
                 "below_count": counts["BELOW"],
@@ -444,6 +457,7 @@ class TradingToolService:
                 bars = self.broker.get_daily_ohlcv(item.market, item.symbol, exchange=item.exchange, days=90)
                 tech = compute_technical_summary(item.market, item.symbol, item.exchange, bars)
                 gap_pct, ma60_status = classify_ma60_gap(tech.latest_close, tech.sma_60)
+                aligned = is_ma_aligned(tech.latest_close, tech.sma_20, tech.sma_60)
                 snapshots.append(
                     WatchlistMa60Snapshot(
                         scan_date=today_kst,
@@ -453,11 +467,15 @@ class TradingToolService:
                         name=item.name or item.symbol.upper(),
                         latest_bar_date=tech.latest_date,
                         close_price=tech.latest_close,
+                        ma20=tech.sma_20,
                         ma60=tech.sma_60,
                         ma60_gap_pct=gap_pct,
                         ma60_status=ma60_status,
+                        is_aligned=aligned,
                         atr_14=tech.atr_14,
+                        return_1d_pct=tech.return_1d_pct,
                         return_5d_pct=tech.return_5d_pct,
+                        return_20d_pct=tech.return_20d_pct,
                         scanned_at=scanned_at,
                     )
                 )

@@ -148,8 +148,9 @@ def create_mcp_server(
     @mcp.tool(
         name="scan_watchlist_ma60",
         description=(
-            "관심 종목 전체(활성·비활성 후보 포함)의 일봉 데이터를 조회해 60일 이동평균선(MA60) 이격률, "
-            "상태(상회/근접/하단), ATR(14), 5일 등락률 스냅샷을 별도 테이블(watchlist_ma60_snapshots)에 저장하고 "
+            "관심 종목 전체(활성·비활성 후보 포함)의 일봉 데이터를 조회해 종가, 전일대비(return_1d_pct), "
+            "MA20/MA60, MA60 이격률·상태(상회/근접/하단), 정배열 여부(is_aligned: 종가>MA20>MA60), "
+            "5일/20일 수익률(return_5d_pct/return_20d_pct) 스냅샷을 별도 테이블(watchlist_ma60_snapshots)에 저장하고 "
             "MA60 이격률 내림차순 결과를 반환합니다. 관심 종목을 추가·수정한 직후 force=true로 호출하면 즉시 반영됩니다."
         ),
         annotations=mutate_safe,
