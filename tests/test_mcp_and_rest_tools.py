@@ -114,11 +114,15 @@ def test_dashboard_rest_tools_and_streamable_http_mcp() -> None:
 
     with TestClient(app, base_url="http://127.0.0.1:8000") as client:
         assert client.get("/healthz").status_code == 200
-        assert client.get("/").status_code == 200
-        assert "KIS AI Trader" in client.get("/").text
+        r_index = client.get("/")
+        assert r_index.status_code == 200
+        assert "no-store" in r_index.headers.get("cache-control", "")
+        assert "KIS AI Trader" in r_index.text
         assert client.get("/docs").status_code == 200
 
-        ov = client.get("/api/overview").json()
+        r_ov = client.get("/api/overview")
+        assert "no-store" in r_ov.headers.get("cache-control", "")
+        ov = r_ov.json()
         assert ov["config"]["mode"] == "real"
         assert ov["portfolio"]["total_equity_krw"] > 0
 

@@ -293,17 +293,28 @@ class SupabaseDatabase:
         prefer: str | None = None,
     ) -> Any:
         url = f"{self.rest_url}/{table}"
-        try:
-            resp = self._http.request(
-                method=method.upper(),
-                url=url,
-                headers=self._headers(prefer=prefer),
-                params=params,
-                json=json_body,
-            )
-        except httpx.HTTPError as exc:
-            raise SupabaseDatabaseError(f"Supabase 네트워크 오류 ({table}): {exc}") from exc
+        verb = method.upper()
+        max_attempts = 2 if verb == "GET" else 1
+        resp: httpx.Response | None = None
+        for attempt in range(max_attempts):
+            try:
+                resp = self._http.request(
+                    method=verb,
+                    url=url,
+                    headers=self._headers(prefer=prefer),
+                    params=params,
+                    json=json_body,
+                )
+                break
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as exc:
+                if attempt + 1 < max_attempts:
+                    logger.warning("Supabase transient %s error on %s, retrying once: %s", verb, table, exc)
+                    continue
+                raise SupabaseDatabaseError(f"Supabase 네트워크 오류 ({table}): {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise SupabaseDatabaseError(f"Supabase 네트워크 오류 ({table}): {exc}") from exc
 
+        assert resp is not None
         if resp.status_code >= 400:
             raise SupabaseDatabaseError(
                 f"Supabase API 오류 ({resp.status_code} {method} {table}): {resp.text[:400]}"

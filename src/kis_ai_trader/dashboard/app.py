@@ -12,6 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from kis_ai_trader.config import DEFAULT_USD_KRW_RATE, Settings, load_settings
 from kis_ai_trader.db import summarize_cash_flows
@@ -63,6 +64,41 @@ class OrderUpdateRequest(BaseModel):
     status: str | None = None
     kis_order_no: str | None = None
     message: str | None = Field(default=None, max_length=400)
+
+
+class NoCacheDashboardMiddleware:
+    """Force no-store cache headers on dashboard HTML (`/`) and `/api/*` JSON routes."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path != "/" and not path.startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_no_cache(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = [
+                    (k, v)
+                    for k, v in list(message.get("headers", []))
+                    if k.lower() not in {b"cache-control", b"pragma", b"expires"}
+                ]
+                headers.extend(
+                    [
+                        (b"cache-control", b"no-store, no-cache, must-revalidate, max-age=0"),
+                        (b"pragma", b"no-cache"),
+                        (b"expires", b"0"),
+                    ]
+                )
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_no_cache)
 
 
 def _detect_unrecorded_cash_flow(
@@ -204,6 +240,7 @@ def create_app(
         version="0.5.0",
         lifespan=lifespan,
     )
+    app.add_middleware(NoCacheDashboardMiddleware)
     if use_oauth:
         app.add_middleware(OAuthBasicToPostMiddleware)
 
@@ -232,14 +269,14 @@ def create_app(
         return HTMLResponse(content=STATIC_INDEX_PATH.read_text(encoding="utf-8"))
 
     @app.get("/api/overview", tags=["Dashboard"])
-    async def get_overview() -> dict[str, Any]:
+    def get_overview() -> dict[str, Any]:
         db = tool_service.db
         rm = tool_service.risk_manager
         risk_cfg = rm.get_config()
         latest = db.get_latest_snapshot()
         if latest is None:
             try:
-                summary = await run_in_threadpool(tool_service.refresh_portfolio_snapshot)
+                summary = tool_service.refresh_portfolio_snapshot()
                 latest = db.get_latest_snapshot()
                 risk_snap = rm.get_risk_snapshot(summary)
             except Exception as exc:

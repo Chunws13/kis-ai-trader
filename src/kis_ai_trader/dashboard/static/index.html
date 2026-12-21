@@ -617,7 +617,7 @@
       <div class="badges" id="status-badges"></div>
 
       <div class="actions">
-        <button class="primary" onclick="refreshPortfolio()">잔고 새로고침</button>
+        <button class="primary" id="btn-refresh" onclick="refreshPortfolio()">잔고 새로고침</button>
         <button onclick="window.open('/docs', '_blank')">REST API 문서</button>
         <button class="danger" id="btn-kill" onclick="toggleKillSwitch()">긴급 매매 중지</button>
       </div>
@@ -965,6 +965,7 @@
     let watchlistFilter = "ALL";
     let dismissedHintTs = null;
     let editingTargetKey = null;
+    let latestLoadSeq = 0;
 
     function getTodayKstDate() {
       return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
@@ -1023,9 +1024,22 @@
     }
 
     async function api(url, opts = {}) {
-      const res = await fetch(url, {
-        headers: { "Content-Type": "application/json" },
+      const method = (opts.method || "GET").toUpperCase();
+      let reqUrl = url;
+      if (method === "GET") {
+        const sep = reqUrl.includes("?") ? "&" : "?";
+        reqUrl = `${reqUrl}${sep}_t=${Date.now()}`;
+      }
+      const headers = {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        ...(opts.headers || {}),
+      };
+      const res = await fetch(reqUrl, {
+        cache: "no-store",
         ...opts,
+        headers,
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
@@ -1064,35 +1078,73 @@
       renderEquityChart(items, chartMode);
     }
 
-    async function loadAll() {
-      try {
-        const [overview, equityDaily, equitySnapshots, positionTargets, orders, watchlist, cashFlows] = await Promise.all([
-          api("/api/overview"),
-          api("/api/equity?mode=daily&days=90"),
-          api("/api/equity?mode=snapshot&limit=120"),
-          api("/api/position-targets"),
-          api("/api/orders?limit=60"),
-          api("/api/watchlist"),
-          api("/api/cash-flows?limit=200"),
-        ]);
-        state = {
-          overview,
-          equityDaily: equityDaily.items || [],
-          equitySnapshots: equitySnapshots.items || [],
-          positionTargets: positionTargets.items || [],
-          orders: orders.items || [],
-          watchlist: watchlist.items || [],
-          watchlistMeta: {
-            last_scanned_at: watchlist.last_scanned_at || null,
-            last_scan_date: watchlist.last_scan_date || null,
-            summary: watchlist.summary || null,
-          },
-          cashFlows: cashFlows.items || [],
-          cashFlowSummary: cashFlows.summary || overview.cash_flow_summary || null,
+    async function loadAll({ silent = false } = {}) {
+      const seq = ++latestLoadSeq;
+      const results = await Promise.allSettled([
+        api("/api/overview"),
+        api("/api/equity?mode=daily&days=90"),
+        api("/api/equity?mode=snapshot&limit=120"),
+        api("/api/position-targets"),
+        api("/api/orders?limit=60"),
+        api("/api/watchlist"),
+        api("/api/cash-flows?limit=200"),
+      ]);
+      // Ignore stale responses if a newer refresh already started
+      if (seq !== latestLoadSeq) return;
+
+      const [rOverview, rEqDaily, rEqSnap, rTargets, rOrders, rWatchlist, rCashFlows] = results;
+      const nextState = { ...state };
+      const failed = [];
+
+      if (rOverview.status === "fulfilled") {
+        nextState.overview = rOverview.value;
+      } else {
+        failed.push(rOverview.reason?.message || "overview");
+      }
+      if (rEqDaily.status === "fulfilled") {
+        nextState.equityDaily = rEqDaily.value.items || [];
+      } else {
+        failed.push("일별 자산");
+      }
+      if (rEqSnap.status === "fulfilled") {
+        nextState.equitySnapshots = rEqSnap.value.items || [];
+      } else {
+        failed.push("스냅샷");
+      }
+      if (rTargets.status === "fulfilled") {
+        nextState.positionTargets = rTargets.value.items || [];
+      } else {
+        failed.push("목표가");
+      }
+      if (rOrders.status === "fulfilled") {
+        nextState.orders = rOrders.value.items || [];
+      } else {
+        failed.push("주문내역");
+      }
+      if (rWatchlist.status === "fulfilled") {
+        nextState.watchlist = rWatchlist.value.items || [];
+        nextState.watchlistMeta = {
+          last_scanned_at: rWatchlist.value.last_scanned_at || null,
+          last_scan_date: rWatchlist.value.last_scan_date || null,
+          summary: rWatchlist.value.summary || null,
         };
-        render();
-      } catch (e) {
-        toast("데이터 로드 실패: " + e.message, true);
+      } else {
+        failed.push("관심종목");
+      }
+      if (rCashFlows.status === "fulfilled") {
+        nextState.cashFlows = rCashFlows.value.items || [];
+        nextState.cashFlowSummary = rCashFlows.value.summary || nextState.overview?.cash_flow_summary || null;
+      } else if (nextState.overview?.cash_flow_summary) {
+        nextState.cashFlowSummary = nextState.overview.cash_flow_summary;
+      } else {
+        failed.push("입출금");
+      }
+
+      state = nextState;
+      render();
+
+      if (failed.length && !silent) {
+        toast("일부 데이터 로드 지연: " + failed.join(", "), true);
       }
     }
 
@@ -1605,6 +1657,12 @@
           body: JSON.stringify({ take_profit_price: tp, stop_loss_price: sl }),
         });
         editingTargetKey = null;
+        state.positionTargets = (state.positionTargets || []).map(item => (
+          targetKeyOf(item.market, item.symbol) === targetKeyOf(market, symbol)
+            ? { ...item, take_profit_price: tp, stop_loss_price: sl, target_source: (tp || sl) ? "manual" : "none", has_manual_override: true }
+            : item
+        ));
+        renderPositionTargets(state.positionTargets);
         toast(`${market}:${symbol} 목표 익절/손절 가격을 저장했습니다.`);
         await loadAll();
       } catch (err) {
@@ -1618,6 +1676,7 @@
           method: "DELETE",
         });
         editingTargetKey = null;
+        renderPositionTargets(state.positionTargets);
         toast(`${market}:${symbol} 수동 설정을 해제하고 AI 기본값으로 복원했습니다.`);
         await loadAll();
       } catch (err) {
@@ -1788,6 +1847,12 @@
     }
 
     async function refreshPortfolio() {
+      const btn = document.getElementById("btn-refresh");
+      const origText = btn ? btn.textContent : "잔고 새로고침";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "갱신 중...";
+      }
       try {
         const res = await api("/api/refresh-portfolio", { method: "POST" });
         const synced = Number(res.synced_orders || 0);
@@ -1795,7 +1860,14 @@
           ? `계좌 잔고 갱신 및 한투 체결 내역 ${synced}건을 자동 동기화했습니다.`
           : "계좌 잔고 스냅샷을 갱신했습니다.");
         await loadAll();
-      } catch (e) { toast("잔고 갱신 실패: " + e.message, true); }
+      } catch (e) {
+        toast("잔고 갱신 실패: " + e.message, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      }
     }
 
     async function syncOrdersFromKis() {
@@ -1846,7 +1918,11 @@
         message: document.getElementById("oe-msg").value.trim(),
       };
       try {
-        await api(`/api/orders/${id}`, { method: "PATCH", body: JSON.stringify(payload) });
+        const res = await api(`/api/orders/${id}`, { method: "PATCH", body: JSON.stringify(payload) });
+        if (res?.order) {
+          state.orders = (state.orders || []).map(item => (item.id === id ? res.order : item));
+          renderOrders(state.orders);
+        }
         toast(`주문 #${id} 내역을 수정했습니다.`);
         closeOrderEditor();
         await loadAll();
@@ -1857,7 +1933,11 @@
       const cur = !!state.overview?.kill_switch?.active;
       const reason = cur ? "" : "웹 대시보드에서 사용자가 긴급 매매 중지 활성화";
       try {
-        await api("/api/kill-switch", { method: "POST", body: JSON.stringify({ active: !cur, reason }) });
+        const res = await api("/api/kill-switch", { method: "POST", body: JSON.stringify({ active: !cur, reason }) });
+        if (state.overview && res?.kill_switch) {
+          state.overview.kill_switch = res.kill_switch;
+          render();
+        }
         toast(!cur ? "긴급 매매 중지(Kill Switch)가 활성화되었습니다." : "긴급 매매 중지가 해제되었습니다.");
         await loadAll();
       } catch (e) { toast(e.message, true); }
@@ -1881,6 +1961,8 @@
     async function toggleWl(id, enabled) {
       try {
         await api(`/api/watchlist/${id}`, { method: "PATCH", body: JSON.stringify({ enabled }) });
+        state.watchlist = (state.watchlist || []).map(item => (item.id === id ? { ...item, enabled } : item));
+        renderWatchlist(state.watchlist, state.watchlistMeta);
         await loadAll();
       } catch (e) { toast(e.message, true); }
     }
@@ -1888,6 +1970,8 @@
     async function deleteWl(id) {
       try {
         await api(`/api/watchlist/${id}`, { method: "DELETE" });
+        state.watchlist = (state.watchlist || []).filter(item => item.id !== id);
+        renderWatchlist(state.watchlist, state.watchlistMeta);
         toast("관심 종목을 삭제했습니다.");
         await loadAll();
       } catch (e) { toast(e.message, true); }
@@ -1968,6 +2052,8 @@
     async function deleteCashFlow(id) {
       try {
         await api(`/api/cash-flows/${id}`, { method: "DELETE" });
+        state.cashFlows = (state.cashFlows || []).filter(cf => cf.id !== id);
+        renderCashFlows(state.cashFlows, state.cashFlowSummary);
         toast("입출금 기록을 삭제했습니다.");
         await loadAll();
       } catch (err) { toast("삭제 실패: " + err.message, true); }
@@ -2048,9 +2134,13 @@
         allow_off_hours_execution: document.getElementById("rf-off").value === "true",
       };
       try {
-        await api("/api/risk-config", { method: "PUT", body: JSON.stringify(payload) });
+        const res = await api("/api/risk-config", { method: "PUT", body: JSON.stringify(payload) });
+        if (state.overview && res?.risk_config) {
+          state.overview.risk = { ...(state.overview.risk || {}), ...res.risk_config };
+        }
         toast("리스크 가드레일 설정을 DB에 저장했습니다. 즉시 적용됩니다.");
         toggleRiskEditor(false);
+        render();
         await loadAll();
       } catch (err) { toast("저장 실패: " + err.message, true); }
     }
@@ -2073,7 +2163,12 @@
     });
 
     loadAll();
-    setInterval(loadAll, 30000);
+    setInterval(() => {
+      if (!document.hidden) loadAll({ silent: true });
+    }, 30000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) loadAll({ silent: true });
+    });
   </script>
 </body>
 </html>
