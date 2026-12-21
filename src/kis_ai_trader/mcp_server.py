@@ -289,6 +289,30 @@ def create_mcp_server(
         return service.sync_order_executions(days=days, market=market)
 
     @mcp.tool(
+        name="update_position_target",
+        description=(
+            "보유 종목의 목표 익절가(take_profit_price) 또는 목표 손절가/트레일링 스탑(stop_loss_price)을 "
+            "단독으로 수정해 Supabase DB에 저장합니다. 매매 주문이나 agent_runs 로그 없이 목표가만 갱신하며, "
+            "생략(null)한 값은 기존 설정값(없으면 최근 AI 판단값)을 그대로 유지합니다."
+        ),
+        annotations=mutate_safe,
+    )
+    def update_position_target(
+        market: str,
+        symbol: str,
+        take_profit_price: float | None = None,
+        stop_loss_price: float | None = None,
+    ) -> dict[str, Any]:
+        return service.set_position_target(
+            market=market,
+            symbol=symbol,
+            take_profit_price=take_profit_price,
+            stop_loss_price=stop_loss_price,
+            source="ai",
+            preserve_unset=True,
+        )
+
+    @mcp.tool(
         name="set_kill_switch",
         description="긴급 매매 중지(Kill Switch)를 켜거나(active=True) 해제(active=False)합니다.",
         annotations=mutate_safe,

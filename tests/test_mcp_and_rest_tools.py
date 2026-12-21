@@ -47,6 +47,7 @@ async def test_mcp_server_tools_and_risk_enforcement() -> None:
         "execute_trade",
         "get_recent_trades_and_decisions",
         "sync_order_executions",
+        "update_position_target",
         "set_kill_switch",
     }
     assert expected.issubset(tool_names)
@@ -105,6 +106,33 @@ async def test_mcp_server_tools_and_risk_enforcement() -> None:
     hist_data = hist_res.structured_content or json.loads(hist_res.content[0].text)
     assert len(hist_data["runs"]) == 2
     assert len(hist_data["orders"]) == 2
+
+    # Direct MCP target price update (without adding agent_runs or orders)
+    tp_res = await mcp.call_tool(
+        "update_position_target",
+        {"market": "US", "symbol": "NVDA", "take_profit_price": 160.0, "stop_loss_price": 125.0},
+    )
+    assert not tp_res.is_error
+    tp_data = tp_res.structured_content or json.loads(tp_res.content[0].text)
+    assert tp_data["ok"] is True
+    assert tp_data["target"]["take_profit_price"] == 160.0
+    assert tp_data["target"]["stop_loss_price"] == 125.0
+    assert tp_data["target"]["source"] == "ai"
+
+    sl_res = await mcp.call_tool(
+        "update_position_target",
+        {"market": "US", "symbol": "NVDA", "stop_loss_price": 130.0},
+    )
+    assert not sl_res.is_error
+    sl_data = sl_res.structured_content or json.loads(sl_res.content[0].text)
+    assert sl_data["target"]["take_profit_price"] == 160.0
+    assert sl_data["target"]["stop_loss_price"] == 130.0
+
+    # Ensure no new runs or orders were created by target updates
+    hist_after = await mcp.call_tool("get_recent_trades_and_decisions", {"limit": 10})
+    hist_after_data = hist_after.structured_content or json.loads(hist_after.content[0].text)
+    assert len(hist_after_data["runs"]) == 2
+    assert len(hist_after_data["orders"]) == 2
 
 
 def test_dashboard_rest_tools_and_streamable_http_mcp() -> None:
@@ -419,6 +447,30 @@ def test_position_targets_ai_sync_manual_override_and_dashboard_tab() -> None:
         assert res3[0]["stop_loss_price"] == 65_000.0
         assert res3[0]["target_source"] == "ai"
         assert res3[0]["has_manual_override"] is False
+
+        # Agent tool updates only stop_loss_price (e.g. ATR trailing stop) while preserving TP & without adding orders/runs
+        runs_before = len(client.get("/api/runs").json()["items"])
+        orders_before = len(client.get("/api/orders").json()["items"])
+        r_tool_upd = client.put(
+            "/api/tools/position-target",
+            json={"market": "KR", "symbol": "005930", "stop_loss_price": 69500},
+        )
+        assert r_tool_upd.status_code == 200
+        assert r_tool_upd.json()["target"]["take_profit_price"] == 80_000.0
+        assert r_tool_upd.json()["target"]["stop_loss_price"] == 69_500.0
+        assert r_tool_upd.json()["target"]["source"] == "ai"
+        assert len(client.get("/api/runs").json()["items"]) == runs_before
+        assert len(client.get("/api/orders").json()["items"]) == orders_before
+
+        # Partial update violating final TP > SL or omitting both fields is rejected with 400
+        assert client.put(
+            "/api/tools/position-target",
+            json={"market": "KR", "symbol": "005930", "stop_loss_price": 81000},
+        ).status_code == 400
+        assert client.put(
+            "/api/tools/position-target",
+            json={"market": "KR", "symbol": "005930"},
+        ).status_code == 400
 
 
 def test_order_execution_sync_with_modified_market_order_and_manual_edit() -> None:

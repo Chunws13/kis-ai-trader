@@ -159,6 +159,13 @@ def _detect_unrecorded_cash_flow(
     }
 
 
+class ToolPositionTargetUpdateRequest(BaseModel):
+    market: Market
+    symbol: str = Field(min_length=1, max_length=20)
+    take_profit_price: float | None = Field(default=None, gt=0)
+    stop_loss_price: float | None = Field(default=None, gt=0)
+
+
 class ToolPreviewRiskRequest(BaseModel):
     market: Market
     symbol: str = Field(min_length=1, max_length=20)
@@ -722,6 +729,20 @@ def create_app(
         try:
             return await run_in_threadpool(tool_service.sync_order_executions, days=days, market=market)
         except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/tools/position-target", tags=["AI Agent Tools"])
+    def tool_update_position_target(payload: ToolPositionTargetUpdateRequest) -> dict[str, Any]:
+        try:
+            return tool_service.set_position_target(
+                payload.market.value,
+                payload.symbol,
+                take_profit_price=payload.take_profit_price,
+                stop_loss_price=payload.stop_loss_price,
+                source="ai",
+                preserve_unset=True,
+            )
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     app.mount("/", mcp_http_app)

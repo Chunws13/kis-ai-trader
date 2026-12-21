@@ -255,6 +255,7 @@ class TradingToolService:
         take_profit_price: float | None = None,
         stop_loss_price: float | None = None,
         source: Literal["manual", "ai"] = "manual",
+        preserve_unset: bool = False,
     ) -> dict[str, Any]:
         mkt = Market(market.strip().upper())
         sym = symbol.strip().upper()
@@ -264,18 +265,28 @@ class TradingToolService:
             raise ValueError("목표 익절가는 0보다 커야 합니다.")
         if stop_loss_price is not None and stop_loss_price <= 0:
             raise ValueError("목표 손절가는 0보다 커야 합니다.")
-        if (
-            take_profit_price is not None
-            and stop_loss_price is not None
-            and take_profit_price <= stop_loss_price
-        ):
+        if preserve_unset and take_profit_price is None and stop_loss_price is None:
+            raise ValueError("수정할 목표 익절가(take_profit_price) 또는 목표 손절가(stop_loss_price) 중 하나 이상을 입력하세요.")
+
+        if preserve_unset:
+            key = position_target_key(mkt, sym)
+            base = self.db.list_position_targets().get(key)
+            if base is None:
+                base = self.db.get_latest_decision_targets(limit=200).get(key)
+            final_tp = take_profit_price if take_profit_price is not None else (base.take_profit_price if base else None)
+            final_sl = stop_loss_price if stop_loss_price is not None else (base.stop_loss_price if base else None)
+        else:
+            final_tp = take_profit_price
+            final_sl = stop_loss_price
+
+        if final_tp is not None and final_sl is not None and final_tp <= final_sl:
             raise ValueError("목표 익절가는 목표 손절가보다 높아야 합니다.")
 
         saved = self.db.upsert_position_target(
             mkt,
             sym,
-            take_profit_price=take_profit_price,
-            stop_loss_price=stop_loss_price,
+            take_profit_price=final_tp,
+            stop_loss_price=final_sl,
             source=source,
             preserve_unset=False,
         )
