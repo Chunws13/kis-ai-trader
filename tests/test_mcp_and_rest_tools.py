@@ -128,6 +128,27 @@ async def test_mcp_server_tools_and_risk_enforcement() -> None:
     assert sl_data["target"]["take_profit_price"] == 160.0
     assert sl_data["target"]["stop_loss_price"] == 130.0
 
+    # Clear stop_loss_price explicitly using clear flag with no price arguments
+    clr_res = await mcp.call_tool(
+        "update_position_target",
+        {"market": "US", "symbol": "NVDA", "clear_stop_loss": True},
+    )
+    assert not clr_res.is_error
+    clr_data = clr_res.structured_content or json.loads(clr_res.content[0].text)
+    assert clr_data["target"]["take_profit_price"] == 160.0
+    assert clr_data["target"]["stop_loss_price"] is None
+
+    # Set reference-only exit_reference_price (SMA20) and clear take_profit_price
+    ref_res = await mcp.call_tool(
+        "update_position_target",
+        {"market": "US", "symbol": "NVDA", "exit_reference_price": 128.5, "clear_take_profit": True},
+    )
+    assert not ref_res.is_error
+    ref_data = ref_res.structured_content or json.loads(ref_res.content[0].text)
+    assert ref_data["target"]["take_profit_price"] is None
+    assert ref_data["target"]["stop_loss_price"] is None
+    assert ref_data["target"]["exit_reference_price"] == 128.5
+
     # Ensure no new runs or orders were created by target updates
     hist_after = await mcp.call_tool("get_recent_trades_and_decisions", {"limit": 10})
     hist_after_data = hist_after.structured_content or json.loads(hist_after.content[0].text)
@@ -373,9 +394,10 @@ def test_position_targets_ai_sync_manual_override_and_dashboard_tab() -> None:
     app = create_app(settings=cfg, service=service)
 
     with TestClient(app, base_url="http://127.0.0.1:8000") as client:
-        # Dashboard UI replaces AI decisions tab with TP/SL management tab
+        # Dashboard UI uses Simple Swing A exit reference (SMA20) 3-item view
         html = client.get("/").text
-        assert "목표가 / 손절 관리" in html
+        assert "청산기준 (SMA20)" in html
+        assert "장중 자동 매도 트리거 아님" in html
         assert "AI 판단 근거 &amp; 도구 추적" not in html
 
         # Initial overview creates snapshot with held KR:005930 (avg 70,000, current 72,500)
@@ -387,6 +409,8 @@ def test_position_targets_ai_sync_manual_override_and_dashboard_tab() -> None:
         assert res0[0]["current_price"] == 72_500.0
         assert res0[0]["target_status"] == "UNSET"
         assert res0[0]["target_source"] == "none"
+        assert res0[0]["exit_reference_status"] == "UNSET"
+        assert res0[0]["is_reference_only"] is True
 
         # AI execute_trade automatically syncs take_profit_price / stop_loss_price
         r_exec = client.post(
@@ -462,7 +486,7 @@ def test_position_targets_ai_sync_manual_override_and_dashboard_tab() -> None:
         assert len(client.get("/api/runs").json()["items"]) == runs_before
         assert len(client.get("/api/orders").json()["items"]) == orders_before
 
-        # Partial update violating final TP > SL or omitting both fields is rejected with 400
+        # Partial update violating final TP > SL or omitting all fields/flags is rejected with 400
         assert client.put(
             "/api/tools/position-target",
             json={"market": "KR", "symbol": "005930", "stop_loss_price": 81000},
@@ -471,6 +495,38 @@ def test_position_targets_ai_sync_manual_override_and_dashboard_tab() -> None:
             "/api/tools/position-target",
             json={"market": "KR", "symbol": "005930"},
         ).status_code == 400
+
+        # Clear flags work with NO price arguments (null saved to DB) and stop_loss_price does not reappear from ai_defaults
+        r_clr_sl = client.put(
+            "/api/tools/position-target",
+            json={"market": "KR", "symbol": "005930", "clear_stop_loss": True, "clear_take_profit": True},
+        )
+        assert r_clr_sl.status_code == 200
+        assert r_clr_sl.json()["target"]["stop_loss_price"] is None
+        assert r_clr_sl.json()["target"]["take_profit_price"] is None
+        res_clr = client.get("/api/position-targets").json()["items"]
+        assert res_clr[0]["stop_loss_price"] is None
+        assert res_clr[0]["take_profit_price"] is None
+
+        # Explicit exit_reference_price computes gap %: (72500 - 70000) / 70000 = +3.57% (SAFE), below -> CAUTION
+        r_ref_safe = client.put(
+            "/api/tools/position-target",
+            json={"market": "KR", "symbol": "005930", "exit_reference_price": 70000},
+        )
+        assert r_ref_safe.status_code == 200
+        res_safe = client.get("/api/position-targets").json()["items"][0]
+        assert res_safe["exit_reference_price"] == 70_000.0
+        assert res_safe["exit_reference_gap_pct"] == 3.57
+        assert res_safe["exit_reference_status"] == "SAFE"
+
+        r_ref_caution = client.put(
+            "/api/tools/position-target",
+            json={"market": "KR", "symbol": "005930", "exit_reference_price": 75000},
+        )
+        assert r_ref_caution.status_code == 200
+        res_caution = client.get("/api/position-targets").json()["items"][0]
+        assert res_caution["exit_reference_gap_pct"] == -3.33
+        assert res_caution["exit_reference_status"] == "CAUTION"
 
 
 def test_order_execution_sync_with_modified_market_order_and_manual_edit() -> None:

@@ -105,6 +105,7 @@ class FakeDatabase:
         *,
         take_profit_price: float | None = None,
         stop_loss_price: float | None = None,
+        exit_reference_price: float | None = None,
         source: Literal["manual", "ai"] = "manual",
         preserve_unset: bool = False,
     ) -> PositionTarget:
@@ -115,11 +116,17 @@ class FakeDatabase:
             existing = targets.get(key)
             tp = take_profit_price if (take_profit_price is not None or not preserve_unset) else (existing.take_profit_price if existing else None)
             sl = stop_loss_price if (stop_loss_price is not None or not preserve_unset) else (existing.stop_loss_price if existing else None)
+            exit_ref = (
+                exit_reference_price
+                if (exit_reference_price is not None or not preserve_unset)
+                else (existing.exit_reference_price if existing else None)
+            )
             item = PositionTarget(
                 market=market,
                 symbol=sym,
                 take_profit_price=tp,
                 stop_loss_price=sl,
+                exit_reference_price=exit_ref,
                 source=source,
                 updated_at=utc_now_iso(),
             )

@@ -292,9 +292,11 @@ def create_mcp_server(
     @mcp.tool(
         name="update_position_target",
         description=(
-            "보유 종목의 목표 익절가(take_profit_price) 또는 목표 손절가/트레일링 스탑(stop_loss_price)을 "
-            "단독으로 수정해 Supabase DB에 저장합니다. 매매 주문이나 agent_runs 로그 없이 목표가만 갱신하며, "
-            "생략(null)한 값은 기존 설정값(없으면 최근 AI 판단값)을 그대로 유지합니다."
+            "보유 종목의 청산기준 참고가(exit_reference_price, 예: SMA20) 또는 기존 목표 익절가(take_profit_price) / "
+            "손절가(stop_loss_price)를 단독으로 수정하거나 초기화(null 저장)합니다. "
+            "exit_reference_price는 단순 스윙 A(전일 종가 < SMA20 → 익일 시가 시장가 매도) 참고 표시용이며 장중 자동 매도 트리거가 아닙니다. "
+            "생략(null)한 값은 기존 값을 유지하고, 값을 비우려면 clear_stop_loss=true, clear_take_profit=true, "
+            "clear_exit_reference=true 플래그를 사용하세요(가격 인자 없이 플래그만 true여도 가능)."
         ),
         annotations=mutate_safe,
     )
@@ -303,12 +305,20 @@ def create_mcp_server(
         symbol: str,
         take_profit_price: float | None = None,
         stop_loss_price: float | None = None,
+        exit_reference_price: float | None = None,
+        clear_take_profit: bool = False,
+        clear_stop_loss: bool = False,
+        clear_exit_reference: bool = False,
     ) -> dict[str, Any]:
         return service.set_position_target(
             market=market,
             symbol=symbol,
             take_profit_price=take_profit_price,
             stop_loss_price=stop_loss_price,
+            exit_reference_price=exit_reference_price,
+            clear_take_profit=clear_take_profit,
+            clear_stop_loss=clear_stop_loss,
+            clear_exit_reference=clear_exit_reference,
             source="ai",
             preserve_unset=True,
         )

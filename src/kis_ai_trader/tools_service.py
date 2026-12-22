@@ -152,6 +152,8 @@ class TradingToolService:
 
         saved_targets = self.db.list_position_targets()
         ai_defaults = self.db.get_latest_decision_targets(limit=200)
+        ma60_snaps = self.db.get_latest_watchlist_ma60_snapshots()
+        snap_by_key = {(s.market.value, s.symbol.upper()): s for s in ma60_snaps}
 
         recent_buys: dict[str, dict[str, Any]] = {}
         for order in self.db.get_recent_orders(limit=100):
@@ -185,6 +187,37 @@ class TradingToolService:
                 source = "none"
             else:
                 source = active.source
+
+            # Simple Swing A reference-only exit baseline (explicit exit_reference_price -> latest daily SMA20 snapshot)
+            snap = snap_by_key.get((mkt, sym))
+            snapshot_ma20 = float(snap.ma20) if (snap and snap.ma20 is not None and snap.ma20 > 0) else None
+            snapshot_scan_date = snap.scan_date if snap else ""
+            saved_exit_ref = (
+                float(saved.exit_reference_price)
+                if (saved is not None and saved.exit_reference_price is not None and saved.exit_reference_price > 0)
+                else None
+            )
+            if saved_exit_ref is not None:
+                exit_ref = saved_exit_ref
+                exit_ref_source = saved.source
+            elif snapshot_ma20 is not None:
+                exit_ref = snapshot_ma20
+                exit_ref_source = "snapshot_ma20"
+            else:
+                exit_ref = None
+                exit_ref_source = "none"
+
+            exit_ref_gap_pct = (
+                round((current_price - exit_ref) / exit_ref * 100.0, 2)
+                if (exit_ref and exit_ref > 0 and current_price > 0)
+                else None
+            )
+            if exit_ref is None or exit_ref_gap_pct is None:
+                exit_ref_status = "UNSET"
+            elif exit_ref_gap_pct >= 0.0:
+                exit_ref_status = "SAFE"
+            else:
+                exit_ref_status = "CAUTION"
 
             to_tp_pct = round((tp - current_price) / current_price * 100.0, 2) if (tp and current_price > 0) else None
             to_sl_pct = round((sl - current_price) / current_price * 100.0, 2) if (sl and current_price > 0) else None
@@ -231,6 +264,14 @@ class TradingToolService:
                     "last_buy_at": str(last_buy["created_at"]) if last_buy and last_buy.get("created_at") else None,
                     "take_profit_price": tp,
                     "stop_loss_price": sl,
+                    "exit_reference_price": exit_ref,
+                    "saved_exit_reference_price": saved_exit_ref,
+                    "exit_reference_source": exit_ref_source,
+                    "exit_reference_gap_pct": exit_ref_gap_pct,
+                    "exit_reference_status": exit_ref_status,
+                    "snapshot_ma20": snapshot_ma20,
+                    "snapshot_scan_date": snapshot_scan_date,
+                    "is_reference_only": True,
                     "target_source": source,
                     "has_manual_override": bool(saved is not None and saved.source == "manual"),
                     "ai_default_take_profit": ai_def.take_profit_price if ai_def else None,
@@ -255,6 +296,10 @@ class TradingToolService:
         *,
         take_profit_price: float | None = None,
         stop_loss_price: float | None = None,
+        exit_reference_price: float | None = None,
+        clear_take_profit: bool = False,
+        clear_stop_loss: bool = False,
+        clear_exit_reference: bool = False,
         source: Literal["manual", "ai"] = "manual",
         preserve_unset: bool = False,
     ) -> dict[str, Any]:
@@ -266,19 +311,40 @@ class TradingToolService:
             raise ValueError("목표 익절가는 0보다 커야 합니다.")
         if stop_loss_price is not None and stop_loss_price <= 0:
             raise ValueError("목표 손절가는 0보다 커야 합니다.")
-        if preserve_unset and take_profit_price is None and stop_loss_price is None:
-            raise ValueError("수정할 목표 익절가(take_profit_price) 또는 목표 손절가(stop_loss_price) 중 하나 이상을 입력하세요.")
+        if exit_reference_price is not None and exit_reference_price <= 0:
+            raise ValueError("청산기준 참고가는 0보다 커야 합니다.")
+
+        has_any_change = (
+            take_profit_price is not None
+            or stop_loss_price is not None
+            or exit_reference_price is not None
+            or clear_take_profit
+            or clear_stop_loss
+            or clear_exit_reference
+        )
+        if preserve_unset and not has_any_change:
+            raise ValueError(
+                "수정할 가격(exit_reference_price, take_profit_price, stop_loss_price) 또는 "
+                "초기화 플래그(clear_exit_reference, clear_take_profit, clear_stop_loss) 중 하나 이상을 입력하세요."
+            )
 
         if preserve_unset:
             key = position_target_key(mkt, sym)
-            base = self.db.list_position_targets().get(key)
-            if base is None:
-                base = self.db.get_latest_decision_targets(limit=200).get(key)
-            final_tp = take_profit_price if take_profit_price is not None else (base.take_profit_price if base else None)
-            final_sl = stop_loss_price if stop_loss_price is not None else (base.stop_loss_price if base else None)
+            saved_only = self.db.list_position_targets().get(key)
+            base = saved_only if saved_only is not None else self.db.get_latest_decision_targets(limit=200).get(key)
+            final_tp = None if clear_take_profit else (
+                take_profit_price if take_profit_price is not None else (base.take_profit_price if base else None)
+            )
+            final_sl = None if clear_stop_loss else (
+                stop_loss_price if stop_loss_price is not None else (base.stop_loss_price if base else None)
+            )
+            final_exit_ref = None if clear_exit_reference else (
+                exit_reference_price if exit_reference_price is not None else (saved_only.exit_reference_price if saved_only else None)
+            )
         else:
-            final_tp = take_profit_price
-            final_sl = stop_loss_price
+            final_tp = None if clear_take_profit else take_profit_price
+            final_sl = None if clear_stop_loss else stop_loss_price
+            final_exit_ref = None if clear_exit_reference else exit_reference_price
 
         if final_tp is not None and final_sl is not None and final_tp <= final_sl:
             raise ValueError("목표 익절가는 목표 손절가보다 높아야 합니다.")
@@ -288,6 +354,7 @@ class TradingToolService:
             sym,
             take_profit_price=final_tp,
             stop_loss_price=final_sl,
+            exit_reference_price=final_exit_ref,
             source=source,
             preserve_unset=False,
         )

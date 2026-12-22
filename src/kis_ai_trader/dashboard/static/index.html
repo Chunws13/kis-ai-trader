@@ -179,8 +179,21 @@
       border-radius: 12px; padding: 15px 16px; min-width: 0;
       display: flex; flex-direction: column; gap: 12px;
     }
-    .target-card.status-TP_REACHED { border-color: rgba(34,197,94,.55); }
-    .target-card.status-SL_TRIGGERED { border-color: rgba(239,68,68,.6); }
+    .target-card.status-SAFE,
+    .target-card.status-TP_REACHED { border-color: rgba(34,197,94,.45); }
+    .target-card.status-CAUTION,
+    .target-card.status-SL_TRIGGERED { border-color: rgba(239,68,68,.55); }
+    .target-note {
+      font-size: 12px; color: var(--muted); line-height: 1.5;
+      background: rgba(79,140,255,.08); border: 1px solid rgba(79,140,255,.25);
+      border-radius: 8px; padding: 8px 12px; margin-bottom: 12px;
+    }
+    .target-legacy-note {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 8px; font-size: 11.5px; color: #fde68a;
+      background: rgba(245,158,11,.1); border: 1px solid rgba(245,158,11,.35);
+      border-radius: 7px; padding: 7px 10px;
+    }
     .target-head {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
       gap: 8px;
@@ -188,7 +201,7 @@
     .target-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
     .target-head-right { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
     .target-metrics {
-      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 8px;
     }
     .target-metric {
@@ -245,7 +258,7 @@
       border-radius: 9px; padding: 12px; display: flex; flex-direction: column; gap: 10px;
     }
     .target-edit-grid {
-      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+      display: grid; grid-template-columns: 1fr; gap: 8px;
     }
     .target-edit-field label {
       display: block; font-size: 11.5px; color: var(--muted); font-weight: 600; margin-bottom: 4px;
@@ -525,6 +538,8 @@
 
       .card { padding: 14px; }
       .target-card { padding: 13px; }
+      .target-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .target-metrics .target-metric:last-child { grid-column: 1 / -1; }
       .target-edit-grid { grid-template-columns: 1fr; }
       .target-edit-field input { font-size: 16px; padding: 10px 11px; }
       .target-edit-actions { display: grid; grid-template-columns: 1fr 1fr; }
@@ -716,7 +731,7 @@
 
     <nav class="tabs" role="tablist">
       <button class="tab-btn active" onclick="switchTab('positions', this)">보유 종목</button>
-      <button class="tab-btn" onclick="switchTab('targets', this)">목표가 / 손절 관리</button>
+      <button class="tab-btn" onclick="switchTab('targets', this)">청산기준 (SMA20)</button>
       <button class="tab-btn" onclick="switchTab('orders', this)">주문 / 체결 내역</button>
       <button class="tab-btn" onclick="switchTab('watchlist', this)">관심 종목 관리</button>
       <button class="tab-btn" id="tab-btn-cashflows" onclick="switchTab('cashflows', this)">입출금 관리</button>
@@ -750,8 +765,11 @@
 
     <section id="tab-targets" class="tab-panel card">
       <div class="section-title">
-        <span>보유 종목 체결가 · 목표 익절 / 손절 관리</span>
+        <span>보유 종목 체결가 · 현재가 · 청산기준 (SMA20)</span>
         <div class="target-summary-pills" id="targets-summary"></div>
+      </div>
+      <div class="target-note">
+        <strong>참고 표시용 (장중 자동 매도 트리거 아님)</strong> · 단순 스윙 A 규칙: 전일 종가 &lt; SMA20 마감 시 익일 시가 시장가 매도 (장중 손절·고정 익절 없음)
       </div>
       <div id="targets-container"></div>
     </section>
@@ -1483,18 +1501,17 @@
       const summaryEl = document.getElementById("targets-summary");
       const list = items || [];
 
-      const configuredCount = list.filter(i => i.take_profit_price || i.stop_loss_price).length;
-      const tpReachedCount = list.filter(i => i.target_status === "TP_REACHED").length;
-      const slTriggeredCount = list.filter(i => i.target_status === "SL_TRIGGERED").length;
+      const safeCount = list.filter(i => i.exit_reference_status === "SAFE").length;
+      const cautionCount = list.filter(i => i.exit_reference_status === "CAUTION").length;
       const summaryPills = [
-        `<span class="pill">보유 ${list.length}종목 · 목표 설정 ${configuredCount}건</span>`,
+        `<span class="pill">보유 ${list.length}종목</span>`,
       ];
-      if (tpReachedCount > 0) summaryPills.push(`<span class="pill green">익절 도달 ${tpReachedCount}건</span>`);
-      if (slTriggeredCount > 0) summaryPills.push(`<span class="pill red">손절선 이탈 ${slTriggeredCount}건</span>`);
+      if (safeCount > 0) summaryPills.push(`<span class="pill green">안전 보유 ${safeCount}건</span>`);
+      if (cautionCount > 0) summaryPills.push(`<span class="pill red">20일선 이탈 주의 ${cautionCount}건</span>`);
       summaryEl.innerHTML = summaryPills.join("");
 
       if (!list.length) {
-        container.innerHTML = `<div class="empty">현재 보유 중인 종목이 없습니다. 종목을 매수하면 체결가와 목표 익절·손절 가격을 이곳에서 관리할 수 있습니다.</div>`;
+        container.innerHTML = `<div class="empty">현재 보유 중인 종목이 없습니다. 종목을 매수하면 체결가, 현재가, 청산기준(SMA20) 참고가를 이곳에서 확인할 수 있습니다.</div>`;
         return;
       }
 
@@ -1505,95 +1522,69 @@
         const isEditing = editingTargetKey === key;
         const pnlCls = Number(item.profit_loss_pct || 0) >= 0 ? "pos" : "neg";
 
+        const exitRef = (item.exit_reference_price !== null && item.exit_reference_price !== undefined)
+          ? Number(item.exit_reference_price)
+          : null;
+        const gapPct = (item.exit_reference_gap_pct !== null && item.exit_reference_gap_pct !== undefined)
+          ? Number(item.exit_reference_gap_pct)
+          : null;
+        const refStatus = item.exit_reference_status || "UNSET";
+
         const statusMap = {
-          TP_REACHED: ["green", "익절 도달"],
-          SL_TRIGGERED: ["red", "손절선 이탈"],
-          ACTIVE: ["blue", "모니터링"],
-          UNSET: ["", "목표 미설정"],
+          SAFE: ["green", "안전 보유"],
+          CAUTION: ["red", "20일선 이탈 주의"],
+          UNSET: ["", "기준 미설정"],
         };
-        const [stCls, stLabel] = statusMap[item.target_status] || ["", "미설정"];
-        const sourcePill = item.target_source === "manual"
-          ? `<span class="pill purple">수동 설정</span>`
-          : (item.target_source === "ai" ? `<span class="pill blue">AI 연동</span>` : "");
+        const [stCls, stLabel] = statusMap[refStatus] || ["", "기준 미설정"];
 
-        const tpVal = item.take_profit_price ? fmtPrice(item.take_profit_price, cur) : "미설정";
-        const slVal = item.stop_loss_price ? fmtPrice(item.stop_loss_price, cur) : "미설정";
-
-        let tpSub = "목표 익절가를 설정하세요";
-        if (item.take_profit_price) {
-          const curDiff = item.target_status === "TP_REACHED"
-            ? `<span class="pos"><strong>목표 익절가 도달</strong></span>`
-            : `현재가 대비 ${fmtSignedPct(item.to_tp_pct)}`;
-          const entryDiff = item.entry_to_tp_pct !== null && item.entry_to_tp_pct !== undefined
-            ? ` · 체결가 대비 ${fmtSignedPct(item.entry_to_tp_pct)}`
-            : "";
-          tpSub = `${curDiff}${entryDiff}`;
-        }
-
-        let slSub = "목표 손절가를 설정하세요";
-        if (item.stop_loss_price) {
-          const curDiff = item.target_status === "SL_TRIGGERED"
-            ? `<span class="neg"><strong>손절선 이탈 (${fmtSignedPct(item.to_sl_pct)})</strong></span>`
-            : `현재가 대비 ${fmtSignedPct(item.to_sl_pct)}`;
-          const entryDiff = item.entry_to_sl_pct !== null && item.entry_to_sl_pct !== undefined
-            ? ` · 체결가 대비 ${fmtSignedPct(item.entry_to_sl_pct)}`
-            : "";
-          slSub = `${curDiff}${entryDiff}`;
-        }
+        const sourceMap = {
+          snapshot_ma20: ["blue", "SMA20 자동 연동"],
+          manual: ["purple", "수동 참고값"],
+          ai: ["blue", "AI 참고값"],
+        };
+        const srcMeta = sourceMap[item.exit_reference_source];
+        const sourcePill = srcMeta ? `<span class="pill ${srcMeta[0]}">${esc(srcMeta[1])}</span>` : "";
 
         const showLastBuy = item.last_buy_price && Math.abs(Number(item.last_buy_price) - Number(item.avg_price)) > (cur === "USD" ? 0.01 : 1);
         const entrySub = showLastBuy
           ? `보유 ${Number(item.quantity).toLocaleString("ko-KR")}주 · 최근 매수 ${fmtPrice(item.last_buy_price, cur)}`
           : `보유 ${Number(item.quantity).toLocaleString("ko-KR")}주 · 평가 ${fmtPrice(item.eval_amount, cur)}`;
 
-        let rangeHtml = "";
-        if (item.range_progress_pct !== null && item.range_progress_pct !== undefined) {
-          const clamped = Math.max(0, Math.min(100, Number(item.range_progress_pct)));
-          const fillCls = item.target_status === "TP_REACHED" ? "tp" : (item.target_status === "SL_TRIGGERED" ? "sl" : "");
-          const entryTick = (item.entry_progress_pct !== null && item.entry_progress_pct !== undefined && item.entry_progress_pct >= 0 && item.entry_progress_pct <= 100)
-            ? `<div class="range-entry-tick" style="left:${Number(item.entry_progress_pct).toFixed(1)}%" title="체결가 ${esc(fmtPrice(item.avg_price, cur))}"></div>`
+        const exitValText = exitRef ? fmtPrice(exitRef, cur) : "미설정";
+        const exitValCls = refStatus === "SAFE" ? "pos" : (refStatus === "CAUTION" ? "neg" : "");
+        let exitSub = "최신 일봉 스캔 후 자동 표시";
+        if (exitRef && gapPct !== null) {
+          const gapBadge = refStatus === "SAFE"
+            ? `<span class="pos"><strong>안전 보유 (${fmtSignedPct(gapPct)})</strong></span>`
+            : `<span class="neg"><strong>20일선 이탈 주의 (${fmtSignedPct(gapPct)})</strong></span>`;
+          const dateNote = item.exit_reference_source === "snapshot_ma20" && item.snapshot_scan_date
+            ? ` · ${esc(item.snapshot_scan_date)} 스캔`
             : "";
-          const rrText = item.risk_reward_ratio ? `손익비 1 : ${Number(item.risk_reward_ratio).toFixed(2)}` : `구간 위치 ${Number(item.range_progress_pct).toFixed(1)}%`;
-          rangeHtml = `
-            <div class="target-range">
-              <div class="target-range-top">
-                <span>손절가 ↔ 목표 익절가 구간</span>
-                <strong>${esc(rrText)}</strong>
-              </div>
-              <div class="range-track">
-                <div class="range-fill ${fillCls}" style="width:${clamped.toFixed(1)}%"></div>
-                ${entryTick}
-                <div class="range-cur-dot ${fillCls}" style="left:${clamped.toFixed(1)}%" title="현재가 ${esc(fmtPrice(item.current_price, cur))}"></div>
-              </div>
-              <div class="target-range-foot">
-                <span class="neg">손절 ${esc(fmtPrice(item.stop_loss_price, cur))}</span>
-                <span>체결 ${esc(fmtPrice(item.avg_price, cur))}</span>
-                <span class="pos">익절 ${esc(fmtPrice(item.take_profit_price, cur))}</span>
-              </div>
-            </div>`;
+          exitSub = `${gapBadge}${dateNote}`;
         }
 
-        const hasAiDefault = !!(item.ai_default_take_profit || item.ai_default_stop_loss);
+        const hasLegacy = !!(item.stop_loss_price || item.take_profit_price);
+        const legacyParts = [];
+        if (item.stop_loss_price) legacyParts.push(`구 손절가 ${fmtPrice(item.stop_loss_price, cur)}`);
+        if (item.take_profit_price) legacyParts.push(`구 익절가 ${fmtPrice(item.take_profit_price, cur)}`);
+        const legacyHtml = hasLegacy ? `
+          <div class="target-legacy-note">
+            <span>이전 전략 값 남아있음: ${esc(legacyParts.join(" · "))}</span>
+            <button type="button" class="btn-sm" onclick="clearLegacyTarget('${esc(item.market)}', '${esc(item.symbol)}')">초기화</button>
+          </div>` : "";
+
+        const hasSavedExitRef = item.saved_exit_reference_price !== null && item.saved_exit_reference_price !== undefined;
         const editFormHtml = isEditing ? `
           <form class="target-edit-form" onsubmit="savePositionTarget(event, '${esc(item.market)}', '${esc(item.symbol)}', '${domId}')">
             <div class="target-edit-grid">
               <div class="target-edit-field">
-                <label for="tp-${domId}">목표 익절가 (${esc(cur)})</label>
-                <input id="tp-${domId}" type="number" inputmode="decimal" step="any" min="0.0001" placeholder="미설정 시 비움" value="${item.take_profit_price ?? ''}" />
+                <label for="er-${domId}">청산기준 (SMA20) 참고가 (${esc(cur)}) · 장중 자동 매도 아님</label>
+                <input id="er-${domId}" type="number" inputmode="decimal" step="any" min="0.0001" placeholder="비워두면 최신 SMA20 스냅샷 자동 연동" value="${item.saved_exit_reference_price ?? ''}" />
               </div>
-              <div class="target-edit-field">
-                <label for="sl-${domId}">목표 손절가 (${esc(cur)})</label>
-                <input id="sl-${domId}" type="number" inputmode="decimal" step="any" min="0.0001" placeholder="미설정 시 비움" value="${item.stop_loss_price ?? ''}" />
-              </div>
-            </div>
-            <div class="target-presets">
-              <span>체결가 기준 빠른 설정:</span>
-              <button type="button" class="btn-sm" onclick="applyTargetPreset('${domId}', ${Number(item.avg_price || 0)}, '${esc(cur)}', 10, 5)">+10% / -5%</button>
-              <button type="button" class="btn-sm" onclick="applyTargetPreset('${domId}', ${Number(item.avg_price || 0)}, '${esc(cur)}', 15, 7)">+15% / -7%</button>
-              <button type="button" class="btn-sm" onclick="applyTargetPreset('${domId}', ${Number(item.avg_price || 0)}, '${esc(cur)}', 20, 10)">+20% / -10%</button>
             </div>
             <div class="target-edit-actions">
-              ${item.has_manual_override && hasAiDefault ? `<button type="button" class="btn-sm" onclick="resetPositionTarget('${esc(item.market)}', '${esc(item.symbol)}')">AI 기본값 복원</button>` : ""}
+              ${item.snapshot_ma20 ? `<button type="button" class="btn-sm" onclick="fillSnapshotMa20('${domId}', ${Number(item.snapshot_ma20)})">최신 SMA20 채우기 (${esc(fmtPrice(item.snapshot_ma20, cur))})</button>` : ""}
+              ${hasSavedExitRef ? `<button type="button" class="btn-sm" onclick="resetPositionTarget('${esc(item.market)}', '${esc(item.symbol)}')">자동 연동 복원</button>` : ""}
               <button type="button" class="btn-sm" onclick="clearTargetInputs('${domId}')">값 비우기</button>
               <button type="button" class="btn-sm" onclick="closeTargetEditor()">취소</button>
               <button type="submit" class="primary btn-sm">DB에 저장</button>
@@ -1601,7 +1592,7 @@
           </form>` : "";
 
         return `
-          <div class="target-card status-${esc(item.target_status)}">
+          <div class="target-card status-${esc(refStatus)}">
             <div class="target-head">
               <div class="target-title">
                 <span class="pill ${item.market === 'KR' ? 'blue' : 'purple'}">${esc(item.market)}</span>
@@ -1611,7 +1602,7 @@
               <div class="target-head-right">
                 ${sourcePill}
                 <span class="pill ${stCls}">${esc(stLabel)}</span>
-                <button type="button" class="btn-sm" onclick="toggleTargetEditor('${esc(key)}')">${isEditing ? "닫기" : "목표가 편집"}</button>
+                <button type="button" class="btn-sm" onclick="toggleTargetEditor('${esc(key)}')">${isEditing ? "닫기" : "참고가 편집"}</button>
               </div>
             </div>
 
@@ -1627,18 +1618,13 @@
                 <div class="sub"><span class="${pnlCls}"><strong>${fmtSignedPct(item.profit_loss_pct)}</strong> (${item.profit_loss >= 0 ? "+" : ""}${esc(fmtPrice(item.profit_loss, cur))})</span></div>
               </div>
               <div class="target-metric">
-                <div class="k">목표 익절가</div>
-                <div class="v ${item.take_profit_price ? 'pos' : ''}">${esc(tpVal)}</div>
-                <div class="sub">${tpSub}</div>
-              </div>
-              <div class="target-metric">
-                <div class="k">목표 손절가</div>
-                <div class="v ${item.stop_loss_price ? 'neg' : ''}">${esc(slVal)}</div>
-                <div class="sub">${slSub}</div>
+                <div class="k">청산기준 (SMA20) · 참고용</div>
+                <div class="v ${exitValCls}">${esc(exitValText)}</div>
+                <div class="sub">${exitSub}</div>
               </div>
             </div>
 
-            ${rangeHtml}
+            ${legacyHtml}
             ${editFormHtml}
           </div>`;
       }).join("")}</div>`;
@@ -1654,46 +1640,55 @@
       renderPositionTargets(state.positionTargets);
     }
 
-    function applyTargetPreset(domId, avgPrice, currency, tpPct, slPct) {
-      if (!avgPrice || avgPrice <= 0) return;
-      const digits = currency === "USD" ? 2 : 0;
-      const tp = Number((avgPrice * (1 + tpPct / 100)).toFixed(digits));
-      const sl = Number((avgPrice * (1 - slPct / 100)).toFixed(digits));
-      document.getElementById(`tp-${domId}`).value = tp;
-      document.getElementById(`sl-${domId}`).value = sl;
+    function fillSnapshotMa20(domId, value) {
+      const el = document.getElementById(`er-${domId}`);
+      if (el && value > 0) el.value = value;
     }
 
     function clearTargetInputs(domId) {
-      document.getElementById(`tp-${domId}`).value = "";
-      document.getElementById(`sl-${domId}`).value = "";
+      const el = document.getElementById(`er-${domId}`);
+      if (el) el.value = "";
     }
 
     async function savePositionTarget(e, market, symbol, domId) {
       e.preventDefault();
-      const rawTp = document.getElementById(`tp-${domId}`).value.trim();
-      const rawSl = document.getElementById(`sl-${domId}`).value.trim();
-      const tp = rawTp === "" ? null : Number(rawTp);
-      const sl = rawSl === "" ? null : Number(rawSl);
-      if (tp !== null && sl !== null && tp <= sl) {
-        toast("목표 익절가는 목표 손절가보다 높아야 합니다.", true);
-        return;
-      }
+      const rawEr = document.getElementById(`er-${domId}`).value.trim();
+      const exitRef = rawEr === "" ? null : Number(rawEr);
       try {
         await api(`/api/position-targets/${encodeURIComponent(market)}/${encodeURIComponent(symbol)}`, {
           method: "PUT",
-          body: JSON.stringify({ take_profit_price: tp, stop_loss_price: sl }),
+          body: JSON.stringify({
+            exit_reference_price: exitRef,
+            clear_exit_reference: exitRef === null,
+            clear_take_profit: true,
+            clear_stop_loss: true,
+          }),
         });
         editingTargetKey = null;
-        state.positionTargets = (state.positionTargets || []).map(item => (
-          targetKeyOf(item.market, item.symbol) === targetKeyOf(market, symbol)
-            ? { ...item, take_profit_price: tp, stop_loss_price: sl, target_source: (tp || sl) ? "manual" : "none", has_manual_override: true }
-            : item
-        ));
-        renderPositionTargets(state.positionTargets);
-        toast(`${market}:${symbol} 목표 익절/손절 가격을 저장했습니다.`);
+        toast(exitRef === null
+          ? `${market}:${symbol} 수동 참고가를 비웠습니다. 최신 SMA20 스냅샷을 자동 표시합니다.`
+          : `${market}:${symbol} 청산기준(SMA20) 참고가를 저장했습니다.`);
         await loadAll();
       } catch (err) {
         toast("저장 실패: " + err.message, true);
+      }
+    }
+
+    async function clearLegacyTarget(market, symbol) {
+      const item = (state.positionTargets || []).find(i => targetKeyOf(i.market, i.symbol) === targetKeyOf(market, symbol));
+      try {
+        await api(`/api/position-targets/${encodeURIComponent(market)}/${encodeURIComponent(symbol)}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            exit_reference_price: item?.saved_exit_reference_price ?? null,
+            clear_take_profit: true,
+            clear_stop_loss: true,
+          }),
+        });
+        toast(`${market}:${symbol} 기존 손절/익절가를 초기화했습니다.`);
+        await loadAll();
+      } catch (err) {
+        toast("초기화 실패: " + err.message, true);
       }
     }
 
@@ -1703,8 +1698,7 @@
           method: "DELETE",
         });
         editingTargetKey = null;
-        renderPositionTargets(state.positionTargets);
-        toast(`${market}:${symbol} 수동 설정을 해제하고 AI 기본값으로 복원했습니다.`);
+        toast(`${market}:${symbol} 수동 설정을 해제하고 최신 SMA20 자동 연동으로 복원했습니다.`);
         await loadAll();
       } catch (err) {
         toast("복원 실패: " + err.message, true);

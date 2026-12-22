@@ -202,6 +202,7 @@ class PositionTarget(BaseModel):
     symbol: str
     take_profit_price: float | None = Field(default=None, gt=0)
     stop_loss_price: float | None = Field(default=None, gt=0)
+    exit_reference_price: float | None = Field(default=None, gt=0)
     source: Literal["manual", "ai"] = "manual"
     updated_at: str = Field(default_factory=utc_now_iso)
 

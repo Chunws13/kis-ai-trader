@@ -45,6 +45,10 @@ class KillSwitchRequest(BaseModel):
 class PositionTargetUpdateRequest(BaseModel):
     take_profit_price: float | None = Field(default=None, gt=0)
     stop_loss_price: float | None = Field(default=None, gt=0)
+    exit_reference_price: float | None = Field(default=None, gt=0)
+    clear_take_profit: bool = False
+    clear_stop_loss: bool = False
+    clear_exit_reference: bool = False
 
 
 class CashFlowCreateRequest(BaseModel):
@@ -164,6 +168,10 @@ class ToolPositionTargetUpdateRequest(BaseModel):
     symbol: str = Field(min_length=1, max_length=20)
     take_profit_price: float | None = Field(default=None, gt=0)
     stop_loss_price: float | None = Field(default=None, gt=0)
+    exit_reference_price: float | None = Field(default=None, gt=0)
+    clear_take_profit: bool = False
+    clear_stop_loss: bool = False
+    clear_exit_reference: bool = False
 
 
 class ToolPreviewRiskRequest(BaseModel):
@@ -388,6 +396,10 @@ def create_app(
                 symbol,
                 take_profit_price=payload.take_profit_price,
                 stop_loss_price=payload.stop_loss_price,
+                exit_reference_price=payload.exit_reference_price,
+                clear_take_profit=payload.clear_take_profit,
+                clear_stop_loss=payload.clear_stop_loss,
+                clear_exit_reference=payload.clear_exit_reference,
                 source="manual",
             )
         except ValueError as exc:
@@ -739,6 +751,10 @@ def create_app(
                 payload.symbol,
                 take_profit_price=payload.take_profit_price,
                 stop_loss_price=payload.stop_loss_price,
+                exit_reference_price=payload.exit_reference_price,
+                clear_take_profit=payload.clear_take_profit,
+                clear_stop_loss=payload.clear_stop_loss,
+                clear_exit_reference=payload.clear_exit_reference,
                 source="ai",
                 preserve_unset=True,
             )
