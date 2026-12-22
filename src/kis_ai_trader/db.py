@@ -24,6 +24,8 @@ from kis_ai_trader.models import (
     WatchlistItem,
     WatchlistMa60Snapshot,
     WatchlistMa60Status,
+    WatchlistSwingStatus,
+    classify_swing_status,
     utc_now_iso,
 )
 
@@ -675,6 +677,18 @@ class SupabaseDatabase:
     # --- Watchlist MA60 Daily Snapshots (separate table) ---
     @staticmethod
     def _row_to_ma60_snapshot(row: dict[str, Any]) -> WatchlistMa60Snapshot:
+        close_price = float(row.get("close_price") or 0.0)
+        ma20 = float(row["ma20"]) if row.get("ma20") is not None else None
+        ma60 = float(row["ma60"]) if row.get("ma60") is not None else None
+        raw_swing = str(row.get("swing_status") or "").strip().upper()
+        try:
+            swing_status = (
+                WatchlistSwingStatus(raw_swing)
+                if raw_swing
+                else classify_swing_status(close_price, ma20, ma60)
+            )
+        except ValueError:
+            swing_status = classify_swing_status(close_price, ma20, ma60)
         return WatchlistMa60Snapshot(
             id=int(row["id"]) if row.get("id") is not None else None,
             scan_date=str(row["scan_date"])[:10],
@@ -683,11 +697,12 @@ class SupabaseDatabase:
             exchange=str(row.get("exchange") or "KRX").strip().upper(),
             name=str(row.get("name") or ""),
             latest_bar_date=str(row.get("latest_bar_date") or ""),
-            close_price=float(row.get("close_price") or 0.0),
-            ma20=float(row["ma20"]) if row.get("ma20") is not None else None,
-            ma60=float(row["ma60"]) if row.get("ma60") is not None else None,
+            close_price=close_price,
+            ma20=ma20,
+            ma60=ma60,
             ma60_gap_pct=float(row["ma60_gap_pct"]) if row.get("ma60_gap_pct") is not None else None,
             ma60_status=WatchlistMa60Status(str(row.get("ma60_status") or "UNKNOWN").upper()),
+            swing_status=swing_status,
             is_aligned=bool(row["is_aligned"]) if row.get("is_aligned") is not None else None,
             atr_14=float(row["atr_14"]) if row.get("atr_14") is not None else None,
             return_1d_pct=float(row["return_1d_pct"]) if row.get("return_1d_pct") is not None else None,
@@ -712,6 +727,7 @@ class SupabaseDatabase:
                 "ma60": s.ma60,
                 "ma60_gap_pct": s.ma60_gap_pct,
                 "ma60_status": s.ma60_status.value,
+                "swing_status": s.swing_status.value,
                 "is_aligned": s.is_aligned,
                 "atr_14": s.atr_14,
                 "return_1d_pct": s.return_1d_pct,
@@ -737,7 +753,7 @@ class SupabaseDatabase:
             params={
                 "select": (
                     "id,scan_date,market,symbol,exchange,name,latest_bar_date,"
-                    "close_price,ma20,ma60,ma60_gap_pct,ma60_status,is_aligned,"
+                    "close_price,ma20,ma60,ma60_gap_pct,ma60_status,swing_status,is_aligned,"
                     "atr_14,return_1d_pct,return_5d_pct,return_20d_pct,scanned_at"
                 ),
                 "order": "scan_date.desc,scanned_at.desc,id.desc",

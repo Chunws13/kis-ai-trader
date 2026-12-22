@@ -103,6 +103,7 @@
     }
     .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.45; }
     .pos { color: var(--green); }
+    .warn { color: var(--amber); }
     .neg { color: var(--red); }
 
     /* Chart + Risk Grid */
@@ -839,10 +840,9 @@
       <div class="wl-controls">
         <div class="wl-filter-bar" id="wl-filter-bar">
           <button type="button" class="wl-filter-btn active" onclick="setWatchlistFilter('ALL', this)">전체</button>
-          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('ALIGNED', this)">정배열</button>
-          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('ABOVE', this)">상회 (진입 가능)</button>
-          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('NEAR', this)">근접 (교체 대기)</button>
-          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('BELOW', this)">하단 (관망)</button>
+          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('ENTRY_ALLOWED', this)">진입 가능(정배열)</button>
+          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('HOLD_ONLY', this)">보유만 가능(비정배열)</button>
+          <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('WATCH', this)">관망(청산·하단)</button>
           <button type="button" class="wl-filter-btn" onclick="setWatchlistFilter('HELD', this)">보유중</button>
         </div>
         <div class="wl-sort-bar" id="wl-sort-bar">
@@ -1798,15 +1798,31 @@
       return `<span class="${n >= 0 ? 'pos' : 'neg'}">${n >= 0 ? '+' : ''}${n.toFixed(2)}%</span>`;
     }
 
+    function getWatchlistSwingStatus(w) {
+      if (w && ["ENTRY_ALLOWED", "HOLD_ONLY", "WATCH"].includes(w.swing_status)) {
+        return w.swing_status;
+      }
+      const close = Number(w?.close_price);
+      const ma20 = Number(w?.ma20);
+      const ma60 = Number(w?.ma60);
+      if (!isFinite(close) || close <= 0 || !isFinite(ma20) || ma20 <= 0) return "UNKNOWN";
+      if (close <= ma20) return "WATCH";
+      if (!isFinite(ma60) || ma60 <= 0) return "UNKNOWN";
+      return ma20 > ma60 ? "ENTRY_ALLOWED" : "HOLD_ONLY";
+    }
+
     function renderWatchlist(items, meta) {
       const scanMeta = meta || state.watchlistMeta || {};
+      const list = items || [];
+      const fallbackEntry = list.filter(i => getWatchlistSwingStatus(i) === "ENTRY_ALLOWED").length;
+      const fallbackHoldOnly = list.filter(i => getWatchlistSwingStatus(i) === "HOLD_ONLY").length;
+      const fallbackWatch = list.filter(i => getWatchlistSwingStatus(i) === "WATCH").length;
       const s = scanMeta.summary || {
-        total: items.length,
-        aligned_count: items.filter(i => i.is_aligned === true).length,
-        above_count: items.filter(i => i.ma60_status === "ABOVE").length,
-        near_count: items.filter(i => i.ma60_status === "NEAR").length,
-        below_count: items.filter(i => i.ma60_status === "BELOW").length,
-        held_count: items.filter(i => i.is_held).length,
+        total: list.length,
+        entry_count: fallbackEntry,
+        hold_only_count: fallbackHoldOnly,
+        watch_count: fallbackWatch,
+        held_count: list.filter(i => i.is_held).length,
       };
       const lastScanEl = document.getElementById("wl-last-scanned");
       if (scanMeta.last_scanned_at) {
@@ -1816,19 +1832,18 @@
       }
 
       document.getElementById("wl-summary-grid").innerHTML = [
-        ["정배열 (종가>MA20>MA60)", `${s.aligned_count ?? items.filter(i => i.is_aligned === true).length}종목`, "pos"],
-        ["상회 (MA60 ≥ 0%)", `${s.above_count ?? 0}종목`, "pos"],
-        ["근접 / 하단", `${s.near_count ?? 0} / ${s.below_count ?? 0}종목`, ""],
-        ["보유중 / 전체 후보", `${s.held_count ?? 0} / ${s.total ?? items.length}종목`, ""],
+        ["진입 가능(정배열)", `${s.entry_count ?? fallbackEntry}종목`, "pos"],
+        ["보유만 가능(비정배열)", `${s.hold_only_count ?? fallbackHoldOnly}종목`, "warn"],
+        ["관망(청산·하단)", `${s.watch_count ?? fallbackWatch}종목`, "neg"],
+        ["보유중 / 전체 후보", `${s.held_count ?? 0} / ${s.total ?? list.length}종목`, ""],
       ].map(([k, v, cls]) => (
         `<div class="risk-item"><div class="k">${esc(k)}</div><div class="v ${cls}">${esc(v)}</div></div>`
       )).join("");
 
-      const filtered = (items || []).filter(w => {
+      const filtered = list.filter(w => {
         if (watchlistFilter === "HELD") return !!w.is_held;
-        if (watchlistFilter === "ALIGNED") return w.is_aligned === true;
-        if (watchlistFilter === "ABOVE" || watchlistFilter === "NEAR" || watchlistFilter === "BELOW") {
-          return w.ma60_status === watchlistFilter;
+        if (watchlistFilter === "ENTRY_ALLOWED" || watchlistFilter === "HOLD_ONLY" || watchlistFilter === "WATCH") {
+          return getWatchlistSwingStatus(w) === watchlistFilter;
         }
         return true;
       });
@@ -1836,26 +1851,35 @@
 
       const body = document.getElementById("watchlist-body");
       if (!sorted.length) {
-        const msg = items.length ? "선택한 조건에 해당하는 종목이 없습니다." : "등록된 관심 종목이 없습니다.";
+        const msg = list.length ? "선택한 조건에 해당하는 종목이 없습니다." : "등록된 관심 종목이 없습니다.";
         body.innerHTML = `<tr class="empty-row"><td colspan="11" class="empty">${msg}</td></tr>`;
         return;
       }
 
-      const statusBadgeMap = {
-        ABOVE: ["green", "상회 · 진입 가능"],
-        NEAR: ["amber", "근접 · 교체 대기"],
-        BELOW: ["red", "하단 · 관망"],
-        UNKNOWN: ["", "미스캔"],
+      const swingBadgeMap = {
+        ENTRY_ALLOWED: ["green", "진입 가능(정배열)", "종가 > MA20 > MA60: 신규 진입 및 보유 가능"],
+        HOLD_ONLY: ["amber", "보유만 가능(비정배열)", "종가 > MA20 이지만 MA20 ≤ MA60: 신규 진입 불가, 기존 보유분만 유지"],
+        WATCH: ["red", "관망(청산·하단)", "종가 ≤ MA20: 신규 진입 불가, 보유 중이면 익일 시가 매도 대상"],
+        UNKNOWN: ["", "미스캔", "일봉 MA20/MA60 스냅샷 없음"],
+      };
+      const ma60StatusLabel = {
+        ABOVE: "MA60 상회 (≥0%)",
+        NEAR: "MA60 근접 (-3%~0%)",
+        BELOW: "MA60 하단 (<-3%)",
       };
 
       body.innerHTML = sorted.map(w => {
         const cur = w.currency || (w.market === "US" ? "USD" : "KRW");
-        const [stCls, stLabel] = statusBadgeMap[w.ma60_status] || ["", "미스캔"];
+        const swingStatus = getWatchlistSwingStatus(w);
+        const [stCls, stLabel, stTip] = swingBadgeMap[swingStatus] || swingBadgeMap.UNKNOWN;
         const gap = w.ma60_gap_pct;
         const gapCls = w.ma60_status === "ABOVE" ? "above" : (w.ma60_status === "NEAR" ? "near" : (w.ma60_status === "BELOW" ? "below" : ""));
         const gapText = (gap !== null && gap !== undefined && !isNaN(gap))
           ? `${Number(gap) >= 0 ? "+" : ""}${Number(gap).toFixed(2)}%`
           : "-";
+        const gapTitle = ma60StatusLabel[w.ma60_status]
+          ? `title="보조 참고 · ${ma60StatusLabel[w.ma60_status]}"`
+          : `title="보조 참고 · MA60 이격률"`;
 
         const alignedHtml = w.is_aligned === true
           ? `<span class="pill green" title="종가 > MA20 > MA60 정배열">정배열</span>`
@@ -1886,13 +1910,13 @@
                 ${heldBadge}
               </span>
             </td>
-            <td data-label="상태 구분"><span class="pill ${stCls}">${esc(stLabel)}</span></td>
+            <td data-label="상태 구분"><span class="pill ${stCls}" title="${esc(stTip)}">${esc(stLabel)}</span></td>
             <td data-label="정배열">${alignedHtml}</td>
             <td data-label="종가" class="num">${closeText}</td>
             <td data-label="전일대비" class="num">${ret1dHtml}</td>
             <td data-label="MA20" class="num">${ma20Text}</td>
             <td data-label="MA60" class="num">${ma60Text}</td>
-            <td data-label="MA60 이격률" class="num"><span class="wl-gap ${gapCls}">${gapText}</span></td>
+            <td data-label="MA60 이격률" class="num" ${gapTitle}><span class="wl-gap ${gapCls}">${gapText}</span></td>
             <td data-label="20일 수익률" class="num" ${ret5dTitle}>${ret20dHtml}</td>
             <td data-label="감시"><span class="pill ${w.enabled ? 'green' : ''}">${w.enabled ? '활성' : '비활성'}</span></td>
             <td data-label="작업" class="cell-actions">

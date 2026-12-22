@@ -76,10 +76,17 @@ class WatchlistItem(BaseModel):
 
 
 class WatchlistMa60Status(str, Enum):
-    ABOVE = "ABOVE"      # >= 0% (상회 · 진입 가능)
-    NEAR = "NEAR"        # -3% <= gap < 0% (근접 · 교체 대기)
-    BELOW = "BELOW"      # < -3% (하단 · 관망)
+    ABOVE = "ABOVE"      # >= 0% (상회)
+    NEAR = "NEAR"        # -3% <= gap < 0% (근접)
+    BELOW = "BELOW"      # < -3% (하단)
     UNKNOWN = "UNKNOWN"  # 미스캔 또는 60일 데이터 부족
+
+
+class WatchlistSwingStatus(str, Enum):
+    ENTRY_ALLOWED = "ENTRY_ALLOWED"  # close > ma20 and ma20 > ma60 (진입 가능(정배열))
+    HOLD_ONLY = "HOLD_ONLY"          # close > ma20 and ma20 <= ma60 (보유만 가능(비정배열))
+    WATCH = "WATCH"                  # close <= ma20 (관망(청산·하단))
+    UNKNOWN = "UNKNOWN"              # 미스캔 또는 이동평균 데이터 부족
 
 
 class WatchlistMa60Snapshot(BaseModel):
@@ -95,6 +102,7 @@ class WatchlistMa60Snapshot(BaseModel):
     ma60: float | None = None
     ma60_gap_pct: float | None = None
     ma60_status: WatchlistMa60Status = WatchlistMa60Status.UNKNOWN
+    swing_status: WatchlistSwingStatus = WatchlistSwingStatus.UNKNOWN
     is_aligned: bool | None = None
     atr_14: float | None = None
     return_1d_pct: float | None = None
@@ -107,6 +115,23 @@ def is_ma_aligned(close_price: float, ma20: float | None, ma60: float | None) ->
     if close_price <= 0 or ma20 is None or ma60 is None or ma20 <= 0 or ma60 <= 0:
         return None
     return bool(close_price > ma20 and ma20 > ma60)
+
+
+def classify_swing_status(
+    close_price: float,
+    ma20: float | None,
+    ma60: float | None,
+) -> WatchlistSwingStatus:
+    """Classify candidate under Simple Swing A 3-tier status."""
+    if close_price <= 0 or ma20 is None or ma20 <= 0:
+        return WatchlistSwingStatus.UNKNOWN
+    if close_price <= ma20:
+        return WatchlistSwingStatus.WATCH
+    if ma60 is None or ma60 <= 0:
+        return WatchlistSwingStatus.UNKNOWN
+    if ma20 > ma60:
+        return WatchlistSwingStatus.ENTRY_ALLOWED
+    return WatchlistSwingStatus.HOLD_ONLY
 
 
 def classify_ma60_gap(close_price: float, ma60: float | None) -> tuple[float | None, WatchlistMa60Status]:

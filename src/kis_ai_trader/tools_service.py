@@ -27,7 +27,9 @@ from kis_ai_trader.models import (
     WatchlistItem,
     WatchlistMa60Snapshot,
     WatchlistMa60Status,
+    WatchlistSwingStatus,
     classify_ma60_gap,
+    classify_swing_status,
     is_ma_aligned,
     utc_now_iso,
 )
@@ -398,6 +400,7 @@ class TradingToolService:
         last_scanned_at: str | None = None
         last_scan_date: str | None = None
         counts = {"ABOVE": 0, "NEAR": 0, "BELOW": 0, "UNKNOWN": 0}
+        swing_counts = {"ENTRY_ALLOWED": 0, "HOLD_ONLY": 0, "WATCH": 0, "UNKNOWN": 0}
         aligned_count = 0
         held_count = 0
 
@@ -411,6 +414,11 @@ class TradingToolService:
 
             status = snap.ma60_status.value if snap else WatchlistMa60Status.UNKNOWN.value
             counts[status] = counts.get(status, 0) + 1
+
+            swing_status = snap.swing_status.value if snap else WatchlistSwingStatus.UNKNOWN.value
+            if snap is not None and swing_status == WatchlistSwingStatus.UNKNOWN.value:
+                swing_status = classify_swing_status(snap.close_price, snap.ma20, snap.ma60).value
+            swing_counts[swing_status] = swing_counts.get(swing_status, 0) + 1
 
             aligned = snap.is_aligned if snap else None
             if aligned is None and snap is not None:
@@ -434,6 +442,7 @@ class TradingToolService:
                     "ma60": snap.ma60 if snap else None,
                     "ma60_gap_pct": snap.ma60_gap_pct if snap else None,
                     "ma60_status": status,
+                    "swing_status": swing_status,
                     "is_aligned": aligned,
                     "atr_14": snap.atr_14 if snap else None,
                     "return_1d_pct": snap.return_1d_pct if snap else None,
@@ -460,6 +469,10 @@ class TradingToolService:
             "last_scan_date": last_scan_date,
             "summary": {
                 "total": len(merged),
+                "entry_count": swing_counts["ENTRY_ALLOWED"],
+                "hold_only_count": swing_counts["HOLD_ONLY"],
+                "watch_count": swing_counts["WATCH"],
+                "swing_unknown_count": swing_counts["UNKNOWN"],
                 "aligned_count": aligned_count,
                 "above_count": counts["ABOVE"],
                 "near_count": counts["NEAR"],
@@ -524,6 +537,7 @@ class TradingToolService:
                 bars = self.broker.get_daily_ohlcv(item.market, item.symbol, exchange=item.exchange, days=90)
                 tech = compute_technical_summary(item.market, item.symbol, item.exchange, bars)
                 gap_pct, ma60_status = classify_ma60_gap(tech.latest_close, tech.sma_60)
+                swing_status = classify_swing_status(tech.latest_close, tech.sma_20, tech.sma_60)
                 aligned = is_ma_aligned(tech.latest_close, tech.sma_20, tech.sma_60)
                 snapshots.append(
                     WatchlistMa60Snapshot(
@@ -538,6 +552,7 @@ class TradingToolService:
                         ma60=tech.sma_60,
                         ma60_gap_pct=gap_pct,
                         ma60_status=ma60_status,
+                        swing_status=swing_status,
                         is_aligned=aligned,
                         atr_14=tech.atr_14,
                         return_1d_pct=tech.return_1d_pct,

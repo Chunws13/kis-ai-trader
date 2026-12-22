@@ -10,7 +10,14 @@ from kis_ai_trader.config import Settings
 from kis_ai_trader.dashboard.app import create_app
 from kis_ai_trader.db import aggregate_daily_equity
 from kis_ai_trader.mcp_server import create_mcp_server
-from kis_ai_trader.models import RiskConfig, WatchlistMa60Status, classify_ma60_gap, is_ma_aligned
+from kis_ai_trader.models import (
+    RiskConfig,
+    WatchlistMa60Status,
+    WatchlistSwingStatus,
+    classify_ma60_gap,
+    classify_swing_status,
+    is_ma_aligned,
+)
 from tests.fakes import build_test_service
 
 
@@ -660,6 +667,20 @@ def test_watchlist_ma60_scanner_schedule_sorting_and_select_only_read() -> None:
     assert is_ma_aligned(11000, 9900, 10000) is False
     assert is_ma_aligned(11000, None, 10000) is None
 
+    # Simple Swing A 3-tier status boundary checks
+    assert classify_swing_status(29770, 27986, 27042) == WatchlistSwingStatus.ENTRY_ALLOWED
+    # 091180 / 487240 case: close > ma60 but ma20 <= ma60 -> HOLD_ONLY (not ENTRY_ALLOWED)
+    assert classify_swing_status(25410, 22809, 23098) == WatchlistSwingStatus.HOLD_ONLY
+    assert classify_swing_status(28005, 25755, 26931) == WatchlistSwingStatus.HOLD_ONLY
+    assert classify_swing_status(26000, 25000, 25000) == WatchlistSwingStatus.HOLD_ONLY
+    # Exit / watch when close <= ma20 (even when ma60 is missing)
+    assert classify_swing_status(22809, 22809, 23098) == WatchlistSwingStatus.WATCH
+    assert classify_swing_status(22000, 22809, 21000) == WatchlistSwingStatus.WATCH
+    assert classify_swing_status(22000, 22809, None) == WatchlistSwingStatus.WATCH
+    # Missing required moving average for close > ma20 -> UNKNOWN
+    assert classify_swing_status(26000, 25000, None) == WatchlistSwingStatus.UNKNOWN
+    assert classify_swing_status(26000, None, 25000) == WatchlistSwingStatus.UNKNOWN
+
     cfg = _settings(dry_run=True)
     service = build_test_service(cfg, risk_config=RiskConfig(allow_off_hours_execution=True))
     app = create_app(settings=cfg, service=service)
@@ -724,14 +745,32 @@ def test_watchlist_ma60_scanner_schedule_sorting_and_select_only_read() -> None:
         assert samsung["return_5d_pct"] is not None
         assert samsung["return_20d_pct"] is not None
         assert samsung["is_aligned"] == (samsung["close_price"] > samsung["ma20"] > samsung["ma60"])
+        assert samsung["swing_status"] == classify_swing_status(
+            samsung["close_price"], samsung["ma20"], samsung["ma60"]
+        ).value
         assert samsung["atr_14"] is not None
         assert "aligned_count" in wl1["summary"]
+        assert "entry_count" in wl1["summary"]
+        assert "hold_only_count" in wl1["summary"]
+        assert "watch_count" in wl1["summary"]
+        assert "swing_unknown_count" in wl1["summary"]
+        assert (
+            wl1["summary"]["entry_count"]
+            + wl1["summary"]["hold_only_count"]
+            + wl1["summary"]["watch_count"]
+            + wl1["summary"]["swing_unknown_count"]
+        ) == wl1["summary"]["total"]
 
-        # Watchlist HTML hides ATR(14) column and displays Simple Swing A columns & sort controls
+        # Watchlist HTML hides ATR(14) column and displays Simple Swing A 3-tier status, columns & sort controls
         html = client.get("/").text
         assert "ATR14" not in html
         assert "전일대비" in html and "MA20" in html and "20일 수익률" in html and "정배열" in html
         assert "aligned_ret20" in html and "ret20_desc" in html
+        assert "진입 가능(정배열)" in html
+        assert "보유만 가능(비정배열)" in html
+        assert "관망(청산·하단)" in html
+        assert "상회 · 진입 가능" not in html
+        assert "근접 · 교체 대기" not in html
 
         # 7) Existing watchlist CRUD (add / update / toggle / delete) + REST scan tool work cleanly
         r_add = client.post("/api/watchlist", json={"market": "KR", "symbol": "445290", "exchange": "KRX", "name": "KODEX 로봇액티브"})
