@@ -698,8 +698,8 @@
           <span class="section-meta" id="chart-meta">일별 마감 기준</span>
         </div>
         <div class="chart-legend" id="chart-legend">
-          <span class="legend-item"><span class="legend-swatch" id="legend-eq-color" style="background:#22c55e;"></span>총 추정 자산</span>
-          <span class="legend-item"><span class="legend-swatch dashed"></span>투자 원금 (순입금액)</span>
+          <span class="legend-item"><span class="legend-swatch" id="legend-eq-color" style="background:linear-gradient(90deg,#22c55e 50%,#ef4444 50%);"></span>총 추정 자산 (수익/손실)</span>
+          <span class="legend-item"><span class="legend-swatch dashed" id="legend-base-swatch"></span><span id="legend-base-label">투자 원금 (순입금액)</span></span>
         </div>
         <div class="chart-wrap" id="equity-chart"></div>
       </div>
@@ -1339,6 +1339,67 @@
       ), 0);
     }
 
+    function buildSplitEquitySeries(pts, baseVals, baseYs) {
+      const posColorRuns = [];
+      const negColorRuns = [];
+      const posAreas = [];
+      const negAreas = [];
+
+      const pushSeg = (isPos, p0, p1) => {
+        const lineRuns = isPos ? posColorRuns : negColorRuns;
+        const areaRuns = isPos ? posAreas : negAreas;
+        const lastLine = lineRuns[lineRuns.length - 1];
+        const canContinue = lastLine && Math.abs(lastLine[lastLine.length - 1][0] - p0[0]) < 1e-6 && Math.abs(lastLine[lastLine.length - 1][1] - p0[1]) < 1e-6;
+        if (canContinue) {
+          lastLine.push([p1[0], p1[1]]);
+          areaRuns[areaRuns.length - 1].top.push([p1[0], p1[1]]);
+          areaRuns[areaRuns.length - 1].base.push([p1[0], p1[2]]);
+        } else {
+          lineRuns.push([[p0[0], p0[1]], [p1[0], p1[1]]]);
+          areaRuns.push({
+            top: [[p0[0], p0[1]], [p1[0], p1[1]]],
+            base: [[p0[0], p0[2]], [p1[0], p1[2]]],
+          });
+        }
+      };
+
+      for (let i = 0; i < pts.length - 1; i++) {
+        const d0 = pts[i][2] - baseVals[i];
+        const d1 = pts[i + 1][2] - baseVals[i + 1];
+        const p0 = [pts[i][0], pts[i][1], baseYs[i]];
+        const p1 = [pts[i + 1][0], pts[i + 1][1], baseYs[i + 1]];
+
+        if ((d0 > 0 && d1 < 0) || (d0 < 0 && d1 > 0)) {
+          const t = d0 / (d0 - d1);
+          const xc = p0[0] + t * (p1[0] - p0[0]);
+          const yc = p0[1] + t * (p1[1] - p0[1]);
+          const pc = [xc, yc, yc];
+          pushSeg(d0 > 0, p0, pc);
+          pushSeg(d1 > 0, pc, p1);
+        } else {
+          const isPos = d0 === 0 ? d1 >= 0 : d0 > 0;
+          pushSeg(isPos, p0, p1);
+        }
+      }
+
+      const toLinePath = runs => runs.map(run =>
+        run.map((p, idx) => `${idx === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ")
+      ).join(" ");
+
+      const toAreaPaths = runs => runs.map(run => {
+        const top = run.top.map((p, idx) => `${idx === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+        const base = [...run.base].reverse().map(p => `L${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+        return `${top} ${base} Z`;
+      });
+
+      return {
+        posLineD: toLinePath(posColorRuns),
+        negLineD: toLinePath(negColorRuns),
+        posAreaDs: toAreaPaths(posAreas),
+        negAreaDs: toAreaPaths(negAreas),
+      };
+    }
+
     function renderEquityChart(items, mode = "daily") {
       const wrap = document.getElementById("equity-chart");
       const legendEl = document.getElementById("chart-legend");
@@ -1353,6 +1414,7 @@
       const principalVals = hasPrincipal
         ? items.map(i => Number(computePrincipalAtDate(getKstDateFromItem(i)) || 0))
         : [];
+      const baseVals = hasPrincipal ? principalVals : vals.map(() => vals[0]);
       const allVals = hasPrincipal ? [...vals, ...principalVals] : vals;
 
       const minV = Math.min(...vals);
@@ -1366,41 +1428,50 @@
       const h = Math.max(165, Math.round(wrap.clientHeight || 210));
       const pl = 12, pr = 12, pt = 18, pb = 28;
       const xStep = items.length > 1 ? (w - pl - pr) / (items.length - 1) : 0;
+      const toY = v => pt + (1 - (v - yMin) / (yMax - yMin)) * (h - pt - pb);
 
       const pts = vals.map((v, idx) => {
         const x = items.length > 1 ? pl + idx * xStep : w / 2;
-        const y = pt + (1 - (v - yMin) / (yMax - yMin)) * (h - pt - pb);
+        const y = toY(v);
         const label = mode === "daily"
           ? (items[idx].date || fmtShortDate(items[idx].timestamp))
           : fmtTime(items[idx].timestamp);
         const pVal = hasPrincipal ? principalVals[idx] : null;
         return [x, y, v, label, pVal];
       });
-      const lineD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
-      const areaD = `${lineD} L${pts[pts.length - 1][0].toFixed(1)},${(h - pb).toFixed(1)} L${pts[0][0].toFixed(1)},${(h - pb).toFixed(1)} Z`;
+      const baseYs = baseVals.map(toY);
 
-      let principalLineSvg = "";
+      let baselineSvg = "";
       if (hasPrincipal) {
-        const pPts = principalVals.map((pv, idx) => {
-          const x = items.length > 1 ? pl + idx * xStep : w / 2;
-          const y = pt + (1 - (pv - yMin) / (yMax - yMin)) * (h - pt - pb);
-          return [x, y];
-        });
-        if (pPts.length > 1) {
-          const pD = pPts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
-          principalLineSvg = `<path d="${pD}" fill="none" stroke="#4f8cff" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.9"/>`;
+        if (pts.length > 1) {
+          const pD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${baseYs[i].toFixed(1)}`).join(" ");
+          baselineSvg = `<path d="${pD}" fill="none" stroke="#4f8cff" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.9"/>`;
         } else {
-          principalLineSvg = `<line x1="${pl}" y1="${pPts[0][1].toFixed(1)}" x2="${w - pr}" y2="${pPts[0][1].toFixed(1)}" stroke="#4f8cff" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.85"/>`;
+          baselineSvg = `<line x1="${pl}" y1="${baseYs[0].toFixed(1)}" x2="${w - pr}" y2="${baseYs[0].toFixed(1)}" stroke="#4f8cff" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.85"/>`;
         }
+      } else if (pts.length > 1) {
+        baselineSvg = `<line x1="${pl}" y1="${baseYs[0].toFixed(1)}" x2="${w - pr}" y2="${baseYs[0].toFixed(1)}" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 4" opacity="0.8"/>`;
       }
 
-      const isUp = hasPrincipal
-        ? vals[vals.length - 1] >= principalVals[principalVals.length - 1]
-        : vals[vals.length - 1] >= vals[0];
-      const stroke = isUp ? "#22c55e" : "#ef4444";
+      const split = items.length > 1
+        ? buildSplitEquitySeries(pts, baseVals, baseYs)
+        : { posLineD: "", negLineD: "", posAreaDs: [], negAreaDs: [] };
 
-      legendEl.style.display = hasPrincipal ? "flex" : "none";
-      document.getElementById("legend-eq-color").style.background = stroke;
+      const showLegend = hasPrincipal || items.length > 1;
+      legendEl.style.display = showLegend ? "flex" : "none";
+      const eqSwatch = document.getElementById("legend-eq-color");
+      if (eqSwatch) {
+        eqSwatch.style.background = "linear-gradient(90deg, #22c55e 50%, #ef4444 50%)";
+      }
+      const baseLabelEl = document.getElementById("legend-base-label");
+      const baseSwatchEl = document.getElementById("legend-base-swatch");
+      if (baseLabelEl) {
+        baseLabelEl.textContent = hasPrincipal ? "투자 원금 (순입금액)" : "시작 기준선";
+      }
+      if (baseSwatchEl) {
+        const bc = hasPrincipal ? "#4f8cff" : "#64748b";
+        baseSwatchEl.style.background = `repeating-linear-gradient(90deg, ${bc} 0 5px, transparent 5px 8px)`;
+      }
 
       if (mode === "daily") {
         document.getElementById("chart-meta").textContent = items.length === 1
@@ -1435,24 +1506,34 @@
       wrap.innerHTML = `
         <svg viewBox="0 0 ${w} ${h}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet">
           <defs>
-            <linearGradient id="eqGrad" x1="0" x2="0" y1="0" y2="1">
-              <stop offset="0%" stop-color="${stroke}" stop-opacity="0.32" />
-              <stop offset="100%" stop-color="${stroke}" stop-opacity="0.01" />
+            <linearGradient id="eqGradPos" x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0%" stop-color="#22c55e" stop-opacity="0.30" />
+              <stop offset="100%" stop-color="#22c55e" stop-opacity="0.05" />
+            </linearGradient>
+            <linearGradient id="eqGradNeg" x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0%" stop-color="#ef4444" stop-opacity="0.05" />
+              <stop offset="100%" stop-color="#ef4444" stop-opacity="0.30" />
             </linearGradient>
           </defs>
           <line x1="${pl}" y1="${pt}" x2="${w - pr}" y2="${pt}" stroke="#263354" stroke-dasharray="4 4"/>
           <line x1="${pl}" y1="${(h - pb + pt) / 2}" x2="${w - pr}" y2="${(h - pb + pt) / 2}" stroke="#263354" stroke-dasharray="4 4"/>
           <line x1="${pl}" y1="${h - pb}" x2="${w - pr}" y2="${h - pb}" stroke="#263354"/>
-          ${items.length > 1 ? `<path d="${areaD}" fill="url(#eqGrad)"/>` : ""}
-          ${principalLineSvg}
-          ${items.length > 1 ? `<path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
-          ${pts.map(p => {
+          ${split.posAreaDs.map(d => `<path d="${d}" fill="url(#eqGradPos)"/>`).join("")}
+          ${split.negAreaDs.map(d => `<path d="${d}" fill="url(#eqGradNeg)"/>`).join("")}
+          ${baselineSvg}
+          ${split.posLineD ? `<path d="${split.posLineD}" fill="none" stroke="#22c55e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
+          ${split.negLineD ? `<path d="${split.negLineD}" fill="none" stroke="#ef4444" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
+          ${pts.map((p, idx) => {
+            const dotColor = vals[idx] >= baseVals[idx] ? "#22c55e" : "#ef4444";
             let tip = `${p[3]}: 총자산 ${fmtKRW(p[2])}`;
             if (p[4] !== null) {
               const diff = p[2] - p[4];
               tip += ` · 원금 ${fmtKRW(p[4])} · 순손익 ${diff >= 0 ? "+" : ""}${fmtKRW(diff)}`;
+            } else if (items.length > 1) {
+              const diff = p[2] - baseVals[idx];
+              tip += ` · 시작 대비 ${diff >= 0 ? "+" : ""}${fmtKRW(diff)}`;
             }
-            return `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${items.length === 1 ? 5 : 3.4}" fill="${stroke}"><title>${esc(tip)}</title></circle>`;
+            return `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${items.length === 1 ? 5 : 3.4}" fill="${dotColor}"><title>${esc(tip)}</title></circle>`;
           }).join("")}
           ${axisLabels}
         </svg>
