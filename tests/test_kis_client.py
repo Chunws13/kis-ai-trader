@@ -160,3 +160,115 @@ def test_cloud_public_url_auto_detection(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("RAILWAY_PUBLIC_DOMAIN")
     monkeypatch.setenv("FLY_APP_NAME", "kis-bot")
     assert s.resolved_public_url == "https://kis-bot.fly.dev"
+
+
+def test_portfolio_balance_failure_is_not_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kis_ai_trader.kis.client import KisApiError
+    from kis_ai_trader.models import MarketAccount
+
+    client = KisClient(_make_settings(dry_run=True))
+    calls: list[str] = []
+
+    def failed_kr():
+        calls.append("KR")
+        raise KisApiError("simulated connect timeout")
+
+    def successful_us():
+        calls.append("US")
+        return MarketAccount(market=Market.US, currency="USD"), 1338.0
+
+    monkeypatch.setattr(client, "get_kr_account", failed_kr)
+    monkeypatch.setattr(client, "get_us_account", successful_us)
+    with pytest.raises(KisApiError, match="connect timeout"):
+        client.get_portfolio_summary()
+    assert calls == ["KR"], "Do not query a second market after the first has failed"
+
+    # Truly empty but successfully fetched balances are valid.
+    monkeypatch.setattr(client, "get_kr_account", lambda: MarketAccount(market=Market.KR, currency="KRW"))
+    assert client.get_portfolio_summary().total_equity_krw == 0
+
+    def failed_us():
+        raise KisApiError("simulated US timeout")
+
+    monkeypatch.setattr(client, "get_us_account", failed_us)
+    with pytest.raises(KisApiError, match="US timeout"):
+        client.get_portfolio_summary()
+
+
+def test_us_cash_failure_is_not_fallback_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kis_ai_trader.kis.client import KisApiError
+
+    client = KisClient(_make_settings(dry_run=True))
+
+    def request(method, path, *args, **kwargs):
+        if "inquire-present-balance" in path:
+            raise KisApiError("simulated cash timeout")
+        return {"rt_cd": "0", "output1": [], "output2": {}}
+
+    monkeypatch.setattr(client, "_request", request)
+    with pytest.raises(KisApiError, match="cash timeout"):
+        client.get_portfolio_summary(enabled_markets=[Market.US])
+
+
+def test_kis_token_refresh_reuses_shared_db_token_and_surfaces_auth_error() -> None:
+    import time
+    from kis_ai_trader.kis.auth import KisAuthError
+
+    settings = _make_settings(dry_run=True)
+    state_db = FakeDatabase()
+    future_exp = time.time() + 3600
+    state_db.set_state(
+        "kis_oauth_token:real",
+        json.dumps(
+            {
+                "base_url": settings.kis_base_url,
+                "app_key_prefix": settings.kis_real_app_key[:8],
+                "access_token": "tok_old",
+                "expires_at": future_exp,
+            }
+        ),
+    )
+    token_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal token_calls
+        if request.url.path == "/oauth2/tokenP":
+            token_calls += 1
+            return httpx.Response(
+                403,
+                json={"error_code": "EGW00133", "error_description": "접근토큰 발급 잠시 후 다시 시도하세요(1분당 1회)"},
+            )
+        auth = request.headers.get("authorization")
+        if auth == "Bearer tok_old":
+            # Simulate another instance having rotated the token in DB.
+            state_db.set_state(
+                "kis_oauth_token:real",
+                json.dumps(
+                    {
+                        "base_url": settings.kis_base_url,
+                        "app_key_prefix": settings.kis_real_app_key[:8],
+                        "access_token": "tok_rotated",
+                        "expires_at": future_exp,
+                    }
+                ),
+            )
+            return httpx.Response(200, json={"rt_cd": "1", "msg_cd": "EGW00121", "msg1": "유효하지 않은 token 입니다."})
+        if auth == "Bearer tok_rotated":
+            return httpx.Response(
+                200,
+                json={"rt_cd": "0", "output": {"stck_prpr": "70000", "prdy_vrss": "0", "prdy_ctrt": "0"}},
+            )
+        return httpx.Response(404, json={"rt_cd": "1", "msg1": "unexpected"})
+
+    client = KisClient(settings, http_client=httpx.Client(transport=httpx.MockTransport(handler)), state_store=state_db)
+    client._limiter.min_interval_sec = 0.0
+
+    q = client.get_quote(Market.KR, "005930")
+    assert q.price == 70000.0
+    assert token_calls == 0, "Should reuse rotated token from DB instead of calling /oauth2/tokenP"
+
+    # If force refresh has no newer DB token, KIS auth JSON error details must be preserved.
+    with pytest.raises(KisAuthError, match="EGW00133"):
+        client.auth.get_access_token(force_refresh=True)
+    assert token_calls == 1
+

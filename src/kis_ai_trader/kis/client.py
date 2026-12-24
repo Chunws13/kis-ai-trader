@@ -170,7 +170,7 @@ class KisClient:
                 force_refresh=(
                     attempt > 1
                     and isinstance(last_error, KisApiError)
-                    and last_error.msg_cd == "EGW00123"
+                    and last_error.msg_cd in {"EGW00123", "EGW00121"}
                 )
             )
             hashkey = self.auth.get_hashkey(json_body) if (use_hashkey and json_body is not None) else None
@@ -210,8 +210,8 @@ class KisClient:
             if resp.status_code >= 400 or (rt_cd and rt_cd != "0"):
                 err = KisApiError(f"KIS API 오류 [{msg_cd}] {msg1} ({path})", msg_cd=msg_cd, raw=data)
                 last_error = err
-                if msg_cd == "EGW00123" and attempt < max_retries:
-                    logger.warning("KIS token expired (EGW00123); forcing refresh.")
+                if msg_cd in {"EGW00123", "EGW00121"} and attempt < max_retries:
+                    logger.warning("KIS token rejected (%s); forcing refresh.", msg_cd)
                     continue
                 if msg_cd in {"EGW00201", "EGW00202"} and attempt < max_retries:
                     time.sleep(1.0 * attempt)
@@ -452,35 +452,31 @@ class KisClient:
         )
 
     def _get_us_cash_and_fx(self) -> tuple[float, float]:
-        try:
-            data = self._request(
-                "GET",
-                "/uapi/overseas-stock/v1/trading/inquire-present-balance",
-                tr_id="CTRP6504R",
-                params={
-                    "CANO": self.cano,
-                    "ACNT_PRDT_CD": self.acnt_prdt_cd,
-                    "WCRC_FRCR_DVSN_CD": "02",
-                    "NATN_CD": "840",
-                    "TR_MKET_CD": "00",
-                    "INQR_DVSN_CD": "00",
-                },
-            )
-            usd_cash = 0.0
-            fx_rate = DEFAULT_USD_KRW_RATE
-            for row in data.get("output2", []) or []:
-                crcy = str(row.get("crcy_cd", "")).upper()
-                if crcy == "USD" or not crcy:
-                    usd_cash = safe_float(row.get("frcr_dncl_amt_2") or row.get("frcr_drwg_psbl_amt_1"))
-                    rate = safe_float(row.get("frst_bltn_exrt"))
-                    if rate > 500:
-                        fx_rate = rate
-                    if crcy == "USD":
-                        break
-            return usd_cash, fx_rate
-        except KisApiError as exc:
-            logger.warning("Failed to fetch US present balance (using fallback): %s", exc)
-            return 0.0, DEFAULT_USD_KRW_RATE
+        data = self._request(
+            "GET",
+            "/uapi/overseas-stock/v1/trading/inquire-present-balance",
+            tr_id="CTRP6504R",
+            params={
+                "CANO": self.cano,
+                "ACNT_PRDT_CD": self.acnt_prdt_cd,
+                "WCRC_FRCR_DVSN_CD": "02",
+                "NATN_CD": "840",
+                "TR_MKET_CD": "00",
+                "INQR_DVSN_CD": "00",
+            },
+        )
+        usd_cash = 0.0
+        fx_rate = DEFAULT_USD_KRW_RATE
+        for row in data.get("output2", []) or []:
+            crcy = str(row.get("crcy_cd", "")).upper()
+            if crcy == "USD" or not crcy:
+                usd_cash = safe_float(row.get("frcr_dncl_amt_2") or row.get("frcr_drwg_psbl_amt_1"))
+                rate = safe_float(row.get("frst_bltn_exrt"))
+                if rate > 500:
+                    fx_rate = rate
+                if crcy == "USD":
+                    break
+        return usd_cash, fx_rate
 
     def get_us_account(self) -> tuple[MarketAccount, float]:
         data = self._request(
@@ -560,11 +556,13 @@ class KisClient:
                 kr_account = self.get_kr_account()
             except KisApiError as exc:
                 logger.error("KR 계좌 잔고 조회 실패: %s", exc)
+                raise
         if Market.US in markets:
             try:
                 us_account, fx_rate = self.get_us_account()
             except KisApiError as exc:
                 logger.error("US 계좌 잔고 조회 실패: %s", exc)
+                raise
 
         total_equity_krw = round(kr_account.total_eval_amount + us_account.total_eval_amount * fx_rate, 0)
         return PortfolioSummary(

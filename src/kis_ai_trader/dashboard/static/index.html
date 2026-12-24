@@ -1223,6 +1223,12 @@
         cfg.db_backend === "supabase" ? "(Supabase DB)" : "(Test DB)";
 
       const warns = [];
+      const pfStatus = ov.portfolio_data_status || {};
+      if (pfStatus.state === "stale") {
+        warns.push("잔고 조회 지연/실패 · 마지막 정상 잔고를 표시합니다 (" + fmtTime(pfStatus.last_success_at) + "). 실시간 값이 아닙니다.");
+      } else if (pfStatus.state === "unavailable") {
+        warns.push("잔고 조회 불가 · 정상 조회 기록이 없습니다.");
+      }
       if (cfg.supabase_url && !cfg.has_supabase_credentials) {
         const ref = cfg.supabase_project_id || "";
         warns.push(`Supabase(${cfg.supabase_url}) Secret Key가 미설정 상태입니다.` + (ref ? ` [프로젝트 ID: ${ref}]` : ""));
@@ -1282,7 +1288,12 @@
         document.getElementById("kpi-us-total").textContent = fmtUSD(pf.us_total);
         document.getElementById("kpi-us-detail").innerHTML =
           `<span class="sub-item">예수금 ${fmtUSD(pf.us_cash)}</span><span class="sub-sep"> · </span><span class="sub-item">손익 <span class="${pf.us_pnl >= 0 ? 'pos' : 'neg'}">${pf.us_pnl >= 0 ? '+' : ''}${fmtUSD(pf.us_pnl)}</span></span>`;
-        document.getElementById("positions-updated").textContent = `기준 시각: ${fmtTime(pf.timestamp)}`;
+        document.getElementById("positions-updated").textContent = `마지막 정상 조회: ${fmtTime(pf.timestamp)}`;
+      } else {
+        for (const id of ["kpi-total-krw", "kpi-kr-total", "kpi-us-total", "kpi-fx-rate", "kpi-kr-detail", "kpi-us-detail"]) {
+          document.getElementById(id).textContent = "—";
+        }
+        document.getElementById("positions-updated").textContent = "잔고 조회 불가";
       }
       const cfs = state.cashFlowSummary || ov.cash_flow_summary;
       const prEl = document.getElementById("kpi-principal-return");
@@ -1300,8 +1311,9 @@
       }
       const dp = Number(risk.daily_change_pct || 0);
       const dpEl = document.getElementById("kpi-daily-pnl");
-      dpEl.textContent = `${dp >= 0 ? "+" : ""}${dp.toFixed(2)}%`;
-      dpEl.className = "kpi-value " + (dp >= 0 ? "pos" : "neg");
+      const dailyKnown = risk.daily_change_pct !== null && risk.daily_change_pct !== undefined && pfStatus.state !== "stale" && pfStatus.state !== "unavailable";
+      dpEl.textContent = dailyKnown ? `${dp >= 0 ? "+" : ""}${dp.toFixed(2)}%` : "—";
+      dpEl.className = "kpi-value " + (dailyKnown ? (dp >= 0 ? "pos" : "neg") : "");
       document.getElementById("kpi-daily-orders").innerHTML =
         `<span class="sub-item">오늘 주문 ${risk.today_orders ?? 0} / ${risk.max_daily_orders ?? "-"}회</span><span class="sub-sep"> · </span><span class="sub-item">손실한도 -${risk.max_daily_loss_pct ?? "-"}%</span>`;
 
@@ -2041,6 +2053,7 @@
         await loadAll();
       } catch (e) {
         toast("잔고 갱신 실패: " + e.message, true);
+        await loadAll({ silent: true });
       } finally {
         if (btn) {
           btn.disabled = false;

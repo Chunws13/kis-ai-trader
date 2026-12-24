@@ -8,7 +8,8 @@ from typing import Any, Literal
 
 from kis_ai_trader.config import Settings
 from kis_ai_trader.db import TradingRepository, create_database, position_target_key
-from kis_ai_trader.kis.client import BrokerClient, KisClient
+from kis_ai_trader.kis.auth import KisAuthError
+from kis_ai_trader.kis.client import BrokerClient, KisApiError, KisClient
 from kis_ai_trader.kis.utils import normalize_exchange_for_order
 from kis_ai_trader.market.hours import KST, get_all_market_statuses
 from kis_ai_trader.market.indicators import compute_technical_summary
@@ -59,11 +60,38 @@ class TradingToolService:
         self.risk_manager = risk_manager
         self.news_fetcher = news_fetcher
         self.db.seed_watchlist_if_empty(self.settings.parse_default_watchlist())
+        self._portfolio_refresh_error_at: str | None = None
 
     def refresh_portfolio_snapshot(self) -> PortfolioSummary:
-        summary = self.broker.get_portfolio_summary(enabled_markets=[Market.KR, Market.US])
-        self.db.record_portfolio_snapshot(summary)
+        try:
+            summary = self.broker.get_portfolio_summary(enabled_markets=[Market.KR, Market.US])
+            self.db.record_portfolio_snapshot(summary)
+        except Exception:
+            # A failed/partial request is not a zero-balance observation.
+            self._portfolio_refresh_error_at = datetime.now(timezone.utc).isoformat()
+            raise
+        self._portfolio_refresh_error_at = None
         return summary
+
+    def portfolio_data_status(self, latest: dict[str, Any] | None) -> dict[str, Any]:
+        timestamp = latest.get("timestamp") if latest else None
+        stale = bool(self._portfolio_refresh_error_at)
+        if timestamp:
+            try:
+                dt = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                now = datetime.now(timezone.utc)
+                # The dashboard's usual snapshot cadence is 30–60 minutes.
+                stale = stale or (now - dt).total_seconds() > 65 * 60
+                stale = stale or dt.astimezone(KST).date() != now.astimezone(KST).date()
+            except ValueError:
+                stale = True
+        return {
+            "state": ("unavailable" if not timestamp else ("stale" if stale else "cached")),
+            "last_success_at": timestamp,
+            "last_error_at": self._portfolio_refresh_error_at,
+        }
 
     def _resolve_exchange_and_name(
         self,
@@ -123,6 +151,7 @@ class TradingToolService:
             }
         return {
             "portfolio": latest,
+            "portfolio_data_status": self.portfolio_data_status(latest),
             "position_targets": self.get_position_targets(latest.get("positions") or []),
             "market_hours": get_all_market_statuses(),
             "kill_switch": self.db.get_kill_switch_status(),
@@ -824,6 +853,7 @@ class TradingToolService:
         enabled_markets = [Market.KR, Market.US]
         portfolio = self.broker.get_portfolio_summary(enabled_markets=enabled_markets)
         self.db.record_portfolio_snapshot(portfolio)
+        self._portfolio_refresh_error_at = None
 
         quote = self.broker.get_quote(mkt, sym, exchange=ex)
         resolved_name = name.strip() or known_name or quote.name or sym
@@ -962,8 +992,14 @@ class TradingToolService:
         if exec_result.status in {OrderStatus.SUBMITTED, OrderStatus.DRY_RUN} and act == TradeAction.BUY:
             self._sync_ai_position_target(decision)
         if exec_result.status == OrderStatus.SUBMITTED:
-            updated_pf = self.broker.get_portfolio_summary(enabled_markets=enabled_markets)
-            self.db.record_portfolio_snapshot(updated_pf)
+            try:
+                updated_pf = self.broker.get_portfolio_summary(enabled_markets=enabled_markets)
+                self.db.record_portfolio_snapshot(updated_pf)
+                self._portfolio_refresh_error_at = None
+            except (KisApiError, KisAuthError) as exc:
+                # A post-submission balance outage must not turn an accepted order into a reported failure.
+                logger.warning("Post-submission portfolio snapshot skipped: %s", exc)
+                self._portfolio_refresh_error_at = datetime.now(timezone.utc).isoformat()
 
         trace = ToolCallTrace(
             step=1,

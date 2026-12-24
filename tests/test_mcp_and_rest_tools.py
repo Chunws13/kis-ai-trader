@@ -786,3 +786,65 @@ def test_watchlist_ma60_scanner_schedule_sorting_and_select_only_read() -> None:
         assert any(i["symbol"] == "445290" for i in r_tool_scan.json()["items"])
         assert client.patch(f"/api/watchlist/{new_id}", json={"enabled": True}).status_code == 200
         assert client.delete(f"/api/watchlist/{new_id}").status_code == 200
+
+
+def test_failed_portfolio_refresh_preserves_last_good_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kis_ai_trader.kis.client import KisApiError
+
+    cfg = _settings(dry_run=True)
+    service = build_test_service(cfg, risk_config=RiskConfig(allow_off_hours_execution=True))
+    app = create_app(settings=cfg, service=service)
+    good_fetch = service.broker.get_portfolio_summary
+    good = service.refresh_portfolio_snapshot()
+    latest = service.db.get_latest_snapshot()
+    assert latest and good.total_equity_krw > 0
+    # Age the fixture so the scheduled endpoint actually attempts a refresh.
+    service.db._snapshots[-1]["timestamp"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    prior = service.db.get_latest_snapshot()
+
+    def failed_fetch(*args, **kwargs):
+        raise KisApiError("simulated KIS timeout")
+
+    monkeypatch.setattr(service.broker, "get_portfolio_summary", failed_fetch)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        cron = client.get("/api/cron/snapshot?min_interval_minutes=25")
+        assert cron.status_code == 200
+        assert cron.json()["ok"] is False and cron.json()["recorded"] is False
+        assert cron.json()["last_timestamp"] == prior["timestamp"]
+        assert service.db.get_latest_snapshot() == prior
+        assert client.post("/api/refresh-portfolio").status_code == 500
+        overview = client.get("/api/overview").json()
+        assert overview["portfolio"]["total_equity_krw"] == good.total_equity_krw
+        assert overview["portfolio_data_status"]["state"] == "stale"
+        assert overview["risk"]["daily_change_pct"] is None
+        assert overview["cash_flow_hint"] is None
+        assert service.get_portfolio_summary(refresh=False)["portfolio_data_status"]["state"] == "stale"
+        assert len(service.db.get_equity_history()) == 1
+
+        # Recover without changing the cron configuration.
+        monkeypatch.setattr(service.broker, "get_portfolio_summary", good_fetch)
+        recovery = client.get("/api/cron/snapshot?min_interval_minutes=25")
+        assert recovery.json()["recorded"] is True
+        overview = client.get("/api/overview").json()
+        assert overview["portfolio_data_status"]["state"] == "cached"
+        assert overview["portfolio_data_status"]["last_error_at"] is None
+        assert len(service.db.get_equity_history()) == 2
+
+
+def test_failed_initial_portfolio_never_creates_zero_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kis_ai_trader.kis.client import KisApiError
+
+    cfg = _settings(dry_run=True)
+    service = build_test_service(cfg, risk_config=RiskConfig(allow_off_hours_execution=True))
+    app = create_app(settings=cfg, service=service)
+
+    def failed_fetch(*args, **kwargs):
+        raise KisApiError("simulated KIS timeout")
+
+    monkeypatch.setattr(service.broker, "get_portfolio_summary", failed_fetch)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        overview = client.get("/api/overview").json()
+        assert overview["portfolio"] is None
+        assert overview["portfolio_data_status"]["state"] == "unavailable"
+        assert overview["risk"]["daily_change_pct"] is None
+        assert not service.db.get_equity_history()

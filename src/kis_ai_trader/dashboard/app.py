@@ -298,18 +298,20 @@ def create_app(
                 logger.warning("Initial portfolio snapshot failed: %s", exc)
                 risk_snap = {
                     "kill_switch": db.get_kill_switch_status(),
-                    "daily_change_pct": 0.0,
+                    "daily_change_pct": None,
                     "today_orders": rm.get_today_order_count(),
                     **risk_cfg.model_dump(),
                 }
         else:
             today_str = datetime.now(timezone.utc).astimezone(KST).strftime("%Y-%m-%d")
-            baseline = db.get_or_set_daily_baseline_equity(today_str, float(latest["total_equity_krw"]))
-            daily_pct = (
-                round((float(latest["total_equity_krw"]) - baseline) / baseline * 100.0, 2)
-                if baseline > 0
-                else 0.0
-            )
+            daily_pct = None
+            if tool_service.portfolio_data_status(latest)["state"] == "cached":
+                baseline = db.get_or_set_daily_baseline_equity(today_str, float(latest["total_equity_krw"]))
+                daily_pct = (
+                    round((float(latest["total_equity_krw"]) - baseline) / baseline * 100.0, 2)
+                    if baseline > 0
+                    else 0.0
+                )
             risk_snap = {
                 "kill_switch": db.get_kill_switch_status(),
                 "daily_change_pct": daily_pct,
@@ -321,10 +323,9 @@ def create_app(
         cash_flows = db.list_cash_flows(limit=500)
         cur_eq = float(latest["total_equity_krw"]) if latest is not None else None
         cf_summary = summarize_cash_flows(cash_flows, current_equity_krw=cur_eq, today_kst=today_str)
-        cf_hint = _detect_unrecorded_cash_flow(
-            db.get_equity_history(limit=2),
-            db.get_recent_orders(limit=20),
-            cash_flows,
+        cf_hint = (
+            _detect_unrecorded_cash_flow(db.get_equity_history(limit=2), db.get_recent_orders(limit=20), cash_flows)
+            if tool_service.portfolio_data_status(latest)["state"] == "cached" else None
         )
 
         return {
@@ -348,6 +349,7 @@ def create_app(
             "kill_switch": db.get_kill_switch_status(),
             "risk": risk_snap,
             "portfolio": latest,
+            "portfolio_data_status": tool_service.portfolio_data_status(latest),
             "cash_flow_summary": cf_summary,
             "cash_flow_hint": cf_hint,
         }
@@ -634,6 +636,8 @@ def create_app(
             return {
                 "ok": False,
                 "recorded": False,
+                "reason": "portfolio_refresh_failed",
+                "last_timestamp": latest.get("timestamp") if latest else None,
                 "error": str(exc),
             }
 

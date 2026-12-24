@@ -46,24 +46,28 @@ class KisAuthManager:
         if self._owns_client:
             self._http.close()
 
-    def _load_cached_token(self) -> None:
+    def _load_cached_token(self, *, exclude_token: str | None = None) -> bool:
         if self._state_store is None:
-            return
+            return False
         try:
             raw = self._state_store.get_state(self._state_key)
             if not raw:
-                return
+                return False
             payload = json.loads(raw)
             if payload.get("base_url") != self.base_url or payload.get("app_key_prefix") != self.app_key[:8]:
-                return
+                return False
             token = payload.get("access_token")
+            if exclude_token and token == exclude_token:
+                return False
             expires_at = float(payload.get("expires_at", 0.0))
             if token and expires_at > time.time() + self.TOKEN_REFRESH_BUFFER_SECONDS:
                 self._access_token = token
                 self._expires_at = expires_at
                 logger.debug("Loaded cached KIS OAuth token from Supabase (expires in ~%ds)", int(expires_at - time.time()))
+                return True
         except Exception as exc:
             logger.warning("Failed to load cached KIS token from Supabase: %s", exc)
+        return False
 
     def _save_cached_token(self, token: str, expires_at: float) -> None:
         if self._state_store is None:
@@ -93,6 +97,11 @@ class KisAuthManager:
             if not self.app_key or not self.app_secret:
                 raise KisAuthError("KIS APP_KEY 또는 APP_SECRET이 설정되지 않았습니다.")
 
+            # Reuse a newer valid token persisted by another process/instance before hitting /oauth2/tokenP
+            # (KIS enforces a 1-request-per-minute issuance limit: EGW00133).
+            if self._load_cached_token(exclude_token=self._access_token if force_refresh else None):
+                return str(self._access_token)
+
             url = f"{self.base_url}/oauth2/tokenP"
             body = {
                 "grant_type": "client_credentials",
@@ -101,10 +110,18 @@ class KisAuthManager:
             }
             try:
                 resp = self._http.post(url, json=body, headers={"content-type": "application/json"})
-                resp.raise_for_status()
-                data = resp.json()
             except Exception as exc:
                 raise KisAuthError(f"KIS 접근 토큰 발급 요청 실패: {exc}") from exc
+
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {}
+
+            if resp.status_code >= 400:
+                code = str(data.get("error_code") or data.get("msg_cd") or resp.status_code)
+                desc = str(data.get("error_description") or data.get("msg1") or resp.text[:200]).strip()
+                raise KisAuthError(f"KIS 접근 토큰 발급 실패 [{code}] {desc}")
 
             token = data.get("access_token")
             if not token:
